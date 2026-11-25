@@ -12,18 +12,20 @@
 - W&B: `zero-shot-kuzushiji` projectへepochごとのtrain/validation lossとStage 1 skeleton accuracy、Stage 2 slot accuracy/exact matchを記録。認証情報は既存のW&B login設定を使用し、APIキーをconfigやコマンドへ書かない。
 - 生成物: `outputs/261125_two_stage_m3_full/unseen_character/` 以下へcheckpoint、summary、`evaluation.json`、labnote result YAMLを保存。W&Bのローカルログも`outputs/261125_two_stage_m3_full/wandb/`以下。
 
-Stage 1とStage 2は別プロセス・別モデルです。以下をPowerShellで上から順に実行してください。各コマンドはリポジトリrootから起動し、表示内容を同時に専用フォルダのlogへ保存します。
+Stage 1とStage 2は別プロセス・別モデルです。以下をGit Bashで上から順に実行してください。各コマンドはリポジトリrootから起動し、表示内容を同時に専用フォルダのlogへ保存します。`set -o pipefail`により、パイプ先の`tee`が成功してもPython側の失敗を終了コードへ反映します。
 
 ## 実行コマンド
 
-```bat
-Set-Location "C:\Users\kotat\MyPrograms\MyKuzushiji\zero-shot-kuzushiji"
+```bash
+cd /c/Users/kotat/MyPrograms/MyKuzushiji/zero-shot-kuzushiji
+source /c/Users/kotat/AppData/Local/anaconda3/etc/profile.d/conda.sh
 conda activate kuzushiji
-New-Item -ItemType Directory -Force -Path outputs/261125_two_stage_m3_full/unseen_character, outputs/261125_two_stage_m3_full/wandb | Out-Null
+set -o pipefail
+mkdir -p outputs/261125_two_stage_m3_full/unseen_character outputs/261125_two_stage_m3_full/wandb
 
-python -m src.two_stage.train_stage1 --config configs/two_stage_m3_full.yaml 2>&1 | Tee-Object -FilePath outputs/261125_two_stage_m3_full/unseen_character/stage1_train.log
-python -m src.two_stage.train_stage2 --config configs/two_stage_m3_full.yaml 2>&1 | Tee-Object -FilePath outputs/261125_two_stage_m3_full/unseen_character/stage2_train.log
-python -m src.two_stage.evaluate --config configs/two_stage_m3_full.yaml 2>&1 | Tee-Object -FilePath outputs/261125_two_stage_m3_full/unseen_character/evaluate.log
+python -m src.two_stage.train_stage1 --config configs/two_stage_m3_full.yaml 2>&1 | tee outputs/261125_two_stage_m3_full/unseen_character/stage1_train.log
+python -m src.two_stage.train_stage2 --config configs/two_stage_m3_full.yaml 2>&1 | tee outputs/261125_two_stage_m3_full/unseen_character/stage2_train.log
+python -m src.two_stage.evaluate --config configs/two_stage_m3_full.yaml 2>&1 | tee outputs/261125_two_stage_m3_full/unseen_character/evaluate.log
 ```
 
 Stage 2のImageNet ViT-B/16重みがtorchvision cacheにない場合は、初回起動時にtorchvisionが公式重みをダウンロードします。W&Bへオンライン記録するため、実行環境で既存のW&B login状態とネットワーク接続を利用してください。
