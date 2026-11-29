@@ -197,6 +197,7 @@ def prepare_class_records(
                     "image_path": str(image_path.resolve()),
                     "char": character,
                     "codepoint": f"U+{ord(character):04X}",
+                    "has_ids": character in ids_by_character,
                     "ids_full": "".join(_tree_to_ids(effective_tree)),
                     "skeleton": skeleton,
                     "components": components,
@@ -296,6 +297,7 @@ def expand_filled_marker_instances(
                 "component": target_component,
                 "char": record["char"],
                 "depth": record["depth"],
+                "has_ids": record.get("has_ids", True),
                 "slot_index": slot_index,
                 "num_slots": len(slot_positions),
             }

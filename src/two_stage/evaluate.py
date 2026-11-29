@@ -19,6 +19,7 @@ from src.two_stage.experiment import (
     prepare_data,
     set_seed,
     start_wandb,
+    write_split_manifest,
     write_json,
 )
 from src.two_stage.models.stage1_classifier import Stage1SkeletonClassifier
@@ -39,6 +40,29 @@ STAGE2_METRIC_KEYS = (
 )
 
 
+def evaluation_strata(record: dict[str, Any], training_components: set[str]) -> set[str]:
+    """Return the overlapping headline and v4 strata for one character record."""
+    if not record.get("has_ids", False):
+        return {"kana"}
+
+    strata = {"kanji"}
+    depth = int(record["depth"])
+    components = list(record["components"])
+    known = [component in training_components for component in components]
+    if depth == 0:
+        strata.add("depth0_kanji_seen" if record["char"] in training_components else "depth0_kanji_unseen")
+    elif depth == 1 or depth >= 2:
+        depth_prefix = "depth1" if depth == 1 else "depth2plus"
+        if known and all(known):
+            novelty = "all_known"
+            strata.add(f"{depth_prefix}_{novelty}")
+        else:
+            strata.add(f"{depth_prefix}_any_unseen")
+            if known and not any(known):
+                strata.add(f"{depth_prefix}_all_unseen")
+    return strata
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate oracle skeleton and slot-filling checkpoints.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -55,10 +79,21 @@ def _metric_pack(rows: list[dict[str, Any]]) -> dict[str, float | int]:
     count = len(rows)
     return {
         "samples": count,
+        "classes": len({row["char"] for row in rows}),
         "stage2.slot_accuracy": 100.0 * sum(row["correct_slots"] for row in rows) / max(1, slots),
         "stage2.slot_exact_match": 100.0 * sum(row["slot_exact"] for row in rows) / max(1, count),
         "char.accuracy_oracle": 100.0 * sum(row["character_correct"] for row in rows) / max(1, count),
         "dict.hit_rate": 100.0 * sum(row["dictionary_hit"] for row in rows) / max(1, count),
+    }
+
+
+def _e2e_metric_pack(rows: list[dict[str, Any]]) -> dict[str, float | int]:
+    count = len(rows)
+    return {
+        "samples": count,
+        "classes": len({row["char"] for row in rows}),
+        "char.accuracy_e2e": 100.0 * sum(row["character_correct"] for row in rows) / max(1, count),
+        "dict.hit_rate_e2e": 100.0 * sum(row["dictionary_hit"] for row in rows) / max(1, count),
     }
 
 
@@ -114,6 +149,9 @@ def evaluate_oracle(
             {
                 "char": character,
                 "depth": int(batch["depth"][0]),
+                "has_ids": bool(batch.get("has_ids", [True])[0]),
+                "skeleton": skeleton,
+                "components": components,
                 "slot_count": len(components),
                 "correct_slots": sum(left == right for left, right in zip(predicted, components)),
                 "slot_exact": predicted == components,
@@ -159,14 +197,18 @@ def load_stage2_checkpoint(path: Path, device: torch.device):
 
 
 @torch.no_grad()
-def evaluate_stage1_checkpoint(path: Path, records: list[dict[str, Any]], image_size: int, device: torch.device):
+def evaluate_stage1_checkpoint(
+    path: Path, records: list[dict[str, Any]], image_size: int, device: torch.device
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     vocabularies = checkpoint["vocabularies"]
     model_config = checkpoint["model_config"]
     model = Stage1SkeletonClassifier(
         len(vocabularies["skeleton_to_id"]),
-        tuple(model_config["encoder_channels"]),
-        float(model_config["dropout"]),
+        encoder=str(model_config.get("encoder", "resnet18")),
+        pretrained=bool(model_config.get("pretrained", True)),
+        encoder_feature_layer=str(model_config.get("encoder_feature_layer", "layer4")),
+        dropout=float(model_config["dropout"]),
     ).to(device)
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
@@ -174,7 +216,10 @@ def evaluate_stage1_checkpoint(path: Path, records: list[dict[str, Any]], image_
     skeleton_to_id = vocabularies["skeleton_to_id"]
     counts = {bucket: {"correct": 0, "total": 0} for bucket in DEPTH_BUCKETS}
     total_correct = 0
+    kanji_correct = 0
+    kanji_total = 0
     unseen_skeletons = 0
+    predictions: dict[str, list[str]] = {}
     loader = DataLoader(ImageRecordDataset(records, image_size), batch_size=1, shuffle=False)
     for batch in tqdm(loader, desc="stage1 skeleton evaluation", leave=False):
         target = [tokens[0] for tokens in batch["skeleton"]]
@@ -182,7 +227,12 @@ def evaluate_stage1_checkpoint(path: Path, records: list[dict[str, Any]], image_
         logits = model(batch["image"].to(device))
         predicted = id_to_skeleton[int(logits.argmax(dim=1))]
         correct = predicted == target
+        image_path = batch["image_path"][0]
+        predictions[image_path] = predicted
         total_correct += int(correct)
+        is_kanji = bool(batch.get("has_ids", [True])[0])
+        kanji_total += int(is_kanji)
+        kanji_correct += int(correct and is_kanji)
         unseen_skeletons += int(key not in skeleton_to_id)
         depth = int(batch["depth"][0])
         for bucket, predicate in DEPTH_BUCKETS.items():
@@ -193,6 +243,7 @@ def evaluate_stage1_checkpoint(path: Path, records: list[dict[str, Any]], image_
     total = len(records)
     return {
         "stage1.skeleton_accuracy": 100.0 * total_correct / max(1, total),
+        "stage1.kanji.skeleton_accuracy": 100.0 * kanji_correct / max(1, kanji_total),
         "samples": total,
         "unseen_skeleton_samples": unseen_skeletons,
         "by_depth": {
@@ -202,7 +253,86 @@ def evaluate_stage1_checkpoint(path: Path, records: list[dict[str, Any]], image_
             }
             for bucket, values in counts.items()
         },
-    }
+    }, predictions
+
+
+@torch.no_grad()
+def evaluate_end_to_end(
+    model: Stage2SlotFiller,
+    records: list[dict[str, Any]],
+    stage1_predictions: dict[str, list[str]],
+    reverse_index,
+    input_vocab: dict[str, int],
+    component_vocab: dict[str, int],
+    image_size: int,
+    device: torch.device,
+) -> list[dict[str, Any]]:
+    component_names = [""] * len(component_vocab)
+    for name, index in component_vocab.items():
+        component_names[index] = name
+    loader = DataLoader(ImageRecordDataset(records, image_size), batch_size=1, shuffle=False)
+    rows: list[dict[str, Any]] = []
+    model.eval()
+    for batch in tqdm(loader, desc="end-to-end evaluation", leave=False):
+        image_path = batch["image_path"][0]
+        if image_path not in stage1_predictions:
+            raise KeyError(f"Stage 1 did not predict a skeleton for {image_path}.")
+        target_skeleton = [tokens[0] for tokens in batch["skeleton"]]
+        skeleton = stage1_predictions[image_path]
+        predicted_components = _predict_components(
+            model, batch["image"][0], skeleton, input_vocab, component_names, device
+        )
+        reconstructed = reconstruct(skeleton, predicted_components, reverse_index)
+        character = batch["char"][0]
+        candidate = reconstructed.character
+        rows.append(
+            {
+                "image_path": image_path,
+                "char": character,
+                "depth": int(batch["depth"][0]),
+                "has_ids": bool(batch.get("has_ids", [True])[0]),
+                "character_correct": character in candidate if isinstance(candidate, list) else candidate == character,
+                "dictionary_hit": reconstructed.dictionary_hit,
+                "skeleton_correct": skeleton == target_skeleton,
+                "predicted_skeleton": skeleton,
+                "predicted_components": predicted_components,
+                "target_components": [tokens[0] for tokens in batch["components"]],
+            }
+        )
+    return rows
+
+
+def _stratified_metrics(
+    oracle_rows: list[dict[str, Any]],
+    e2e_rows: list[dict[str, Any]],
+    stage1_predictions: dict[str, list[str]],
+    training_records: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    training_components = {part for record in training_records for part in record["components"]}
+    names = (
+        "kana", "kanji", "depth0_kanji_seen", "depth0_kanji_unseen",
+        "depth1_all_known", "depth1_any_unseen", "depth1_all_unseen",
+        "depth2plus_all_known", "depth2plus_any_unseen", "depth2plus_all_unseen",
+    )
+    oracle_by_path = {row["image_path"]: row for row in oracle_rows}
+    e2e_by_path = {row["image_path"]: row for row in e2e_rows}
+    grouped = {name: [] for name in names}
+    for row in oracle_rows:
+        for name in evaluation_strata(row, training_components):
+            grouped[name].append(row)
+
+    result: dict[str, dict[str, Any]] = {}
+    for name, rows in grouped.items():
+        packed = _metric_pack(rows)
+        paths = [row["image_path"] for row in rows]
+        packed["stage1.skeleton_accuracy"] = 100.0 * sum(
+            stage1_predictions.get(path) == oracle_by_path[path]["skeleton"] for path in paths
+        ) / max(1, len(paths))
+        e2e = [e2e_by_path[path] for path in paths if path in e2e_by_path]
+        packed["char.accuracy_e2e"] = 100.0 * sum(row["character_correct"] for row in e2e) / max(1, len(e2e))
+        packed["dict.hit_rate_e2e"] = 100.0 * sum(row["dictionary_hit"] for row in e2e) / max(1, len(e2e))
+        result[name] = packed
+    return result
 
 
 def _flatten_labnote_metrics(metrics: dict[str, Any], split_name: str = "random") -> list[dict[str, Any]]:
@@ -234,6 +364,19 @@ def _flatten_labnote_metrics(metrics: dict[str, Any], split_name: str = "random"
                     "unit": "%",
                 }
             )
+    for stratum, packed in metrics.get("strata", {}).items():
+        for key in (
+            "classes", "samples", "stage1.skeleton_accuracy", "stage2.slot_accuracy",
+            "stage2.slot_exact_match", "char.accuracy_oracle", "char.accuracy_e2e",
+            "dict.hit_rate", "dict.hit_rate_e2e",
+        ):
+            flat.append(
+                {
+                    "key": f"{split_name}.{stratum}.{key}",
+                    "value": round(float(packed.get(key, 0)), 2),
+                    "unit": "count" if key in {"classes", "samples"} else "%",
+                }
+            )
     keys = [item["key"] for item in flat]
     if len(keys) != len(set(keys)):
         raise ValueError("labnote metrics contains duplicate keys.")
@@ -249,6 +392,7 @@ def build_labnote_payload(
     experiment_id: str,
     checkpoint_path: Path,
     data_summary: dict[str, Any] | None = None,
+    stage1_checkpoint_path: Path | None = None,
 ) -> dict[str, Any]:
     experiment_config = config["experiment"]
     stage_config = config["stage2"]
@@ -256,13 +400,18 @@ def build_labnote_payload(
         "experiment": {
             "code": experiment_id,
             "title": experiment_config.get("title", "Two-stage baseline"),
-            "date": date.today().isoformat(),
+            "date": date.today(),
             "git_commit": git_metadata().get("commit"),
             "checkpoint": str(checkpoint_path),
             "tags": ["two-stage", "oracle", "baseline"],
         },
         "conditions": {
             "split": experiment_config["split"],
+            "stage1_encoder": config["stage1"].get("encoder", "resnet18"),
+            "stage1_pretrained": config["stage1"].get("pretrained", True),
+            "stage1_encoder_feature_layer": config["stage1"].get("encoder_feature_layer", "layer4"),
+            "stage1_checkpoint": str(stage1_checkpoint_path) if stage1_checkpoint_path else None,
+            "stage2_checkpoint": str(checkpoint_path),
             "stage2_input_mode": stage_config["input_mode"],
             "stage2_encoder": stage_config["encoder"],
             "stage2_pretrained": stage_config["pretrained"],
@@ -297,8 +446,28 @@ def build_labnote_payload(
     }
     serialized = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
     round_trip = yaml.safe_load(serialized)
-    if not isinstance(round_trip, dict) or not round_trip.get("experiment", {}).get("code"):
+    if (
+        not isinstance(round_trip, dict)
+        or not round_trip.get("experiment", {}).get("code")
+        or not isinstance(round_trip.get("experiment", {}).get("date"), date)
+        or not all(isinstance(round_trip.get(section), dict) for section in ("conditions", "params"))
+        or not isinstance(round_trip.get("metrics"), list)
+    ):
         raise ValueError("labnote result YAML failed self-validation.")
+    metric_keys: list[str] = []
+    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/")
+    for metric in round_trip["metrics"]:
+        if (
+            not isinstance(metric, dict)
+            or not isinstance(metric.get("key"), str)
+            or not isinstance(metric.get("value"), (int, float))
+            or not metric["key"]
+            or set(metric["key"]) - allowed
+        ):
+            raise ValueError("labnote result YAML contains an invalid metric.")
+        metric_keys.append(metric["key"])
+    if len(metric_keys) != len(set(metric_keys)):
+        raise ValueError("labnote result YAML contains duplicate metric keys.")
     return payload
 
 
@@ -310,6 +479,12 @@ def main() -> None:
     output_dir = Path(config["experiment"]["output_dir"])
     if not output_dir.is_absolute():
         output_dir = Path(__file__).resolve().parents[2] / output_dir
+    write_split_manifest(
+        output_dir / "split_manifest.json",
+        splits,
+        int(config["experiment"]["seed"]),
+        str(config["experiment"].get("split", "random")),
+    )
     checkpoint_path = args.stage2_checkpoint or output_dir / "stage2" / "best.pt"
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Stage 2 checkpoint not found: {checkpoint_path}")
@@ -326,20 +501,34 @@ def main() -> None:
     )
     if not splits["test"]:
         raise ValueError("Evaluation test split is empty.")
+    stage1_predictions: dict[str, list[str]] = {}
+    e2e_rows: list[dict[str, Any]] = []
     stage1_path = args.stage1_checkpoint or output_dir / "stage1" / "best.pt"
     if stage1_path.is_file():
-        metrics["stage1"] = evaluate_stage1_checkpoint(
+        metrics["stage1"], stage1_predictions = evaluate_stage1_checkpoint(
             stage1_path, splits["test"], int(config["data"]["image_size"]), device
         )
+        e2e_rows = evaluate_end_to_end(
+            model, splits["test"], stage1_predictions, reverse_index,
+            vocabularies["input_vocab"], vocabularies["component_vocab"],
+            int(config["data"]["image_size"]), device,
+        )
+        metrics["end_to_end"] = _e2e_metric_pack(e2e_rows)
+    metrics["strata"] = _stratified_metrics(rows, e2e_rows, stage1_predictions, splits["train"])
     experiment_id = args.experiment_id or config["tracking"].get("result_id") or f"two-stage-{date.today():%y%m%d}"
     yaml_path = args.output or config["tracking"].get("result_yaml")
     yaml_path = Path(yaml_path) if yaml_path else output_dir / f"result_{experiment_id}.yaml"
     if not yaml_path.is_absolute():
         yaml_path = Path(__file__).resolve().parents[2] / yaml_path
-    payload = build_labnote_payload(config, metrics, experiment_id, checkpoint_path, data_summary)
+    payload = build_labnote_payload(
+        config, metrics, experiment_id, checkpoint_path, data_summary, stage1_path
+    )
     yaml_path.parent.mkdir(parents=True, exist_ok=True)
     yaml_path.write_text(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    write_json(output_dir / "evaluation.json", {"metrics": metrics, "data": data_summary, "rows": rows})
+    write_json(
+        output_dir / "evaluation.json",
+        {"metrics": metrics, "data": data_summary, "oracle_rows": rows, "end_to_end_rows": e2e_rows},
+    )
     write_json(output_dir / "summary.json", {"git": git_metadata(), "data": data_summary, "metrics": metrics})
 
     run = start_wandb(config, "two-stage-oracle-evaluation")
@@ -358,10 +547,26 @@ def main() -> None:
                     if isinstance(value, (int, float))
                 }
             )
+        for stratum, packed in metrics["strata"].items():
+            flattened.update(
+                {
+                    f"{split_name}/strata/{stratum}/{key}": value
+                    for key, value in packed.items()
+                    if isinstance(value, (int, float))
+                }
+            )
         if "stage1" in metrics:
             flattened[f"{split_name}/stage1/skeleton_accuracy"] = metrics["stage1"]["stage1.skeleton_accuracy"]
             for depth_name, packed in metrics["stage1"]["by_depth"].items():
                 flattened[f"{split_name}/stage1/{depth_name}/skeleton_accuracy"] = packed["stage1.skeleton_accuracy"]
+        if "end_to_end" in metrics:
+            flattened.update(
+                {
+                    f"{split_name}/end_to_end/{key}": value
+                    for key, value in metrics["end_to_end"].items()
+                    if isinstance(value, (int, float))
+                }
+            )
         run.log(flattened)
         import wandb
 

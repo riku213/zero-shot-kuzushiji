@@ -150,7 +150,21 @@ def stage1_collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "image": torch.stack([item["image"] for item in batch]),
         "skeleton": [item["skeleton"] for item in batch],
         "char": [item["char"] for item in batch],
+        "has_ids": [item.get("has_ids", True) for item in batch],
+        "depth": [int(item.get("depth", 0)) for item in batch],
     }
+
+
+def write_split_manifest(path: Path, splits: dict[str, list[dict[str, Any]]], seed: int, split_mode: str) -> None:
+    payload = {
+        "seed": seed,
+        "split_mode": split_mode,
+        "classes": {
+            name: sorted({record.get("codepoint", f"U+{ord(record['char']):04X}") for record in records})
+            for name, records in splits.items()
+        },
+    }
+    write_json(path, payload)
 
 
 def git_metadata() -> dict[str, str | None]:

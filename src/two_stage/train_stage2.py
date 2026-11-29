@@ -18,6 +18,7 @@ from src.two_stage.experiment import (
     slot_loader,
     stage2_vocabularies,
     start_wandb,
+    write_split_manifest,
     write_json,
 )
 from src.two_stage.models.stage2_filler import Stage2SlotFiller, slot_only_cross_entropy
@@ -30,12 +31,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _run_epoch(model, data_loader, optimizer, device: torch.device) -> tuple[float, float, float]:
+def _run_epoch(model, data_loader, optimizer, device: torch.device) -> tuple[float, float, float, float]:
     training = optimizer is not None
     model.train(training)
     total_loss = 0.0
     total = 0
     total_correct = 0
+    focused_correct = 0
+    focused_total = 0
     image_correct: dict[str, list[int]] = {}
     context = torch.enable_grad() if training else torch.no_grad()
     with context:
@@ -55,6 +58,11 @@ def _run_epoch(model, data_loader, optimizer, device: torch.device) -> tuple[flo
             total_loss += float(loss.detach()) * targets.numel()
             total += targets.numel()
             total_correct += int(correct.sum())
+            has_ids = batch.get("has_ids", torch.ones_like(targets, dtype=torch.bool)).to(device).bool()
+            depths = batch.get("depth", torch.ones_like(targets)).to(device)
+            focused = has_ids & (depths >= 1)
+            focused_total += int(focused.sum())
+            focused_correct += int((correct & focused).sum())
             for image_path, is_correct in zip(batch["image_path"], correct.tolist()):
                 counts = image_correct.setdefault(image_path, [0, 0])
                 counts[0] += int(is_correct)
@@ -64,6 +72,7 @@ def _run_epoch(model, data_loader, optimizer, device: torch.device) -> tuple[flo
         total_loss / max(1, total),
         total_correct / max(1, total),
         exact_matches / max(1, len(image_correct)),
+        focused_correct / max(1, focused_total),
     )
 
 
@@ -72,6 +81,13 @@ def main() -> None:
     config = load_config(args.config.resolve())
     set_seed(int(config["experiment"]["seed"]))
     splits, _, summary = prepare_data(config)
+    output_root = resolve_path(config["experiment"]["output_dir"])
+    write_split_manifest(
+        output_root / "split_manifest.json",
+        splits,
+        int(config["experiment"]["seed"]),
+        str(config["experiment"].get("split", "random")),
+    )
     if not splits["train"] or not splits["validation"]:
         raise ValueError("Stage 2 requires non-empty train and validation splits.")
     data_config = config["data"]
@@ -146,23 +162,27 @@ def main() -> None:
             }
         )
         for epoch in range(1, int(stage_config["epochs"]) + 1):
-            train_loss, train_accuracy, train_exact = _run_epoch(model, train_loader, optimizer, device)
-            validation_loss, validation_accuracy, validation_exact = _run_epoch(
+            train_loss, train_accuracy, train_exact, train_focused_accuracy = _run_epoch(
+                model, train_loader, optimizer, device
+            )
+            validation_loss, validation_accuracy, validation_exact, validation_focused_accuracy = _run_epoch(
                 model, validation_loader, None, device
             )
             metrics = {
                 "epoch": epoch,
                 "stage2/train_loss": train_loss,
                 "stage2/train_slot_accuracy": train_accuracy,
+                "stage2/train_kanji_depth1plus_slot_accuracy": train_focused_accuracy,
                 "stage2/train_slot_exact_match": train_exact,
                 "stage2/validation_loss": validation_loss,
                 "stage2/validation_slot_accuracy": validation_accuracy,
+                "stage2/validation_kanji_depth1plus_slot_accuracy": validation_focused_accuracy,
                 "stage2/validation_slot_exact_match": validation_exact,
             }
             run.log(metrics, step=epoch)
             print(metrics)
-            if validation_accuracy > best_accuracy + min_delta:
-                best_accuracy = validation_accuracy
+            if validation_focused_accuracy > best_accuracy + min_delta:
+                best_accuracy = validation_focused_accuracy
                 best_loss = validation_loss
                 best_epoch = epoch
                 epochs_without_improvement = 0
@@ -179,7 +199,7 @@ def main() -> None:
         run.log(
             {
                 "stage2/best_validation_loss": best_loss,
-                "stage2/best_validation_slot_accuracy": best_accuracy,
+                "stage2/best_validation_kanji_depth1plus_slot_accuracy": best_accuracy,
                 "stage2/best_epoch": best_epoch,
                 "stage2/stopped_epoch": epoch,
             }

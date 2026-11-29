@@ -7,6 +7,11 @@ outputs/*
 !outputs/261125_two_stage_m3_full/
 outputs/261125_two_stage_m3_full/*
 !outputs/261125_two_stage_m3_full/command.md
+!outputs/261129_two_stage_m35_resnet/
+outputs/261129_two_stage_m35_resnet/*
+!outputs/261129_two_stage_m35_resnet/unseen_character/
+outputs/261129_two_stage_m35_resnet/unseen_character/*
+!outputs/261129_two_stage_m35_resnet/unseen_character/command.md
 wandb/
 tmp_test_check/
 AGENTS.md

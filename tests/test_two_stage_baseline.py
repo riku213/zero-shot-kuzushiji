@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,13 +19,21 @@ from src.two_stage.data.pipeline import (
     resolve_effective_tree,
     split_records,
 )
-from src.two_stage.evaluate import build_labnote_payload, evaluate_oracle
-from src.two_stage.experiment import skeleton_vocabulary, stage2_vocabularies
+from src.two_stage.evaluate import (
+    _stratified_metrics,
+    build_labnote_payload,
+    evaluate_end_to_end,
+    evaluate_oracle,
+    evaluation_strata,
+    _e2e_metric_pack,
+)
+from src.two_stage.experiment import skeleton_vocabulary, stage2_vocabularies, write_split_manifest
 from src.two_stage.experiment import slot_loader
 from src.two_stage.train_stage1 import _run_epoch as run_stage1_epoch
 from src.two_stage.train_stage2 import _run_epoch as run_stage2_epoch
 from src.structured_codebook import STRUCTURE_SYMBOLS
 from src.two_stage.models.stage1_classifier import Stage1SkeletonClassifier
+from src.two_stage.models.image_encoder import ResNet18FeatureEncoder
 from src.two_stage.models.stage2_filler import (
     Stage2SlotFiller,
     VisionTransformerEncoder,
@@ -35,6 +44,77 @@ from structured_codebook import IDSNode, parse_ids_expression
 
 
 class TwoStageBaselineTests(unittest.TestCase):
+    def test_evaluation_strata_distinguishes_kana_and_component_novelty(self) -> None:
+        training_components = {"木", "日"}
+        records = [
+            ({"char": "あ", "has_ids": False, "depth": 0, "components": ["あ"]}, {"kana"}),
+            ({"char": "木", "has_ids": True, "depth": 0, "components": ["木"]}, {"kanji", "depth0_kanji_seen"}),
+            ({"char": "水", "has_ids": True, "depth": 0, "components": ["水"]}, {"kanji", "depth0_kanji_unseen"}),
+            ({"char": "明", "has_ids": True, "depth": 1, "components": ["日", "月"]}, {"kanji", "depth1_any_unseen"}),
+            ({"char": "休", "has_ids": True, "depth": 1, "components": ["木", "日"]}, {"kanji", "depth1_all_known"}),
+            (
+                {"char": "𠮷", "has_ids": True, "depth": 2, "components": ["𠮷", "𠮷"]},
+                {"kanji", "depth2plus_any_unseen", "depth2plus_all_unseen"},
+            ),
+        ]
+
+        for record, expected in records:
+            with self.subTest(char=record["char"]):
+                self.assertEqual(evaluation_strata(record, training_components), expected)
+
+    def test_stratified_metrics_include_counts_skeleton_and_end_to_end(self) -> None:
+        record = {
+            "image_path": "sample.png", "char": "明", "depth": 1, "has_ids": True,
+            "components": ["日", "月"], "skeleton": ["⿰", "□", "□"],
+            "slot_count": 2, "correct_slots": 2, "slot_exact": True,
+            "character_correct": True, "dictionary_hit": True,
+        }
+        e2e_row = {**record, "character_correct": True, "dictionary_hit": True}
+        metrics = _stratified_metrics(
+            [record], [e2e_row], {"sample.png": ["⿰", "□", "□"]},
+            [{"char": "木", "components": ["木"]}, {"char": "日", "components": ["日"]}],
+        )
+
+        self.assertEqual(metrics["depth1_any_unseen"]["classes"], 1)
+        self.assertEqual(metrics["depth1_any_unseen"]["samples"], 1)
+        self.assertEqual(metrics["depth1_any_unseen"]["stage1.skeleton_accuracy"], 100.0)
+        self.assertEqual(metrics["depth1_any_unseen"]["char.accuracy_e2e"], 100.0)
+
+    def test_end_to_end_uses_predicted_skeleton_and_reports_character_accuracy(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image_path = Path(temp_dir) / "sample.png"
+            Image.new("RGB", (32, 32), color="white").save(image_path)
+            record = {
+                "image_path": str(image_path), "char": "明", "depth": 1, "has_ids": True,
+                "skeleton": ["⿰", "□", "□"], "components": ["日", "月"],
+            }
+            input_vocab = {"<PAD>": 0, "□": 1, "<FILLED>": 2, "⿰": 3}
+            component_vocab = {"日": 0, "月": 1}
+            reverse_index = ReverseIDSIndex.from_trees({"明": parse_ids_expression("⿰日月")})
+            rows = evaluate_end_to_end(
+                _FixedSlotModel([0, 1]), [record], {str(image_path): ["⿰", "□", "□"]},
+                reverse_index, input_vocab, component_vocab, 32, torch.device("cpu"),
+            )
+
+        packed = _e2e_metric_pack(rows)
+        self.assertEqual(packed["char.accuracy_e2e"], 100.0)
+        self.assertEqual(packed["dict.hit_rate_e2e"], 100.0)
+        self.assertEqual(packed["samples"], 1)
+
+    def test_split_manifest_lists_deterministic_codepoints(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manifest_path = Path(temp_dir) / "split_manifest.json"
+            write_split_manifest(
+                manifest_path,
+                {"train": [{"char": "日"}, {"char": "木"}], "validation": [], "test": []},
+                seed=42,
+                split_mode="unseen_character",
+            )
+            manifest = __import__("json").loads(manifest_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(manifest["classes"]["train"], ["U+65E5", "U+6728"])
+        self.assertEqual(manifest["seed"], 42)
+
     def test_filled_marker_instances_expand_by_slot_without_component_inputs(self) -> None:
         record = {
             "image_path": "unused.png",
@@ -55,7 +135,7 @@ class TwoStageBaselineTests(unittest.TestCase):
         self.assertEqual([item["target_id"] for item in instances], [0, 0, 0])
 
     def test_model_output_vocabularies_are_separate_and_slot_loss_is_masked(self) -> None:
-        stage1 = Stage1SkeletonClassifier(num_skeletons=3, channels=(8,), dropout=0)
+        stage1 = Stage1SkeletonClassifier(num_skeletons=3, pretrained=False, dropout=0)
         stage1_logits = stage1(torch.randn(2, 3, 32, 32))
         self.assertEqual(stage1_logits.shape, (2, 3))
 
@@ -78,6 +158,15 @@ class TwoStageBaselineTests(unittest.TestCase):
         loss = slot_only_cross_entropy(logits, torch.tensor([1, 2]), torch.tensor([2, 3]))
         expected = torch.nn.functional.cross_entropy(logits[torch.arange(2), torch.tensor([1, 2])], torch.tensor([2, 3]))
         self.assertTrue(torch.allclose(loss, expected))
+
+    def test_resnet18_feature_layers_return_spatial_feature_maps(self) -> None:
+        images = torch.randn(1, 3, 128, 128)
+        for layer, expected_shape in (("layer4", (1, 512, 4, 4)), ("layer3", (1, 256, 8, 8))):
+            with self.subTest(layer=layer):
+                encoder = ResNet18FeatureEncoder(pretrained=False, feature_layer=layer).eval()
+                with torch.no_grad():
+                    features = encoder(images)
+                self.assertEqual(tuple(features.shape), expected_shape)
 
     def test_pretrained_vit_resizes_positions_for_configured_image_size(self) -> None:
         class FakeEncoder(torch.nn.Module):
@@ -214,12 +303,12 @@ class TwoStageBaselineTests(unittest.TestCase):
                     "char": [row["char"] for row in rows],
                 }
             )
-            model = Stage1SkeletonClassifier(1, channels=(8,), dropout=0)
+            model = Stage1SkeletonClassifier(1, pretrained=False, dropout=0)
             with torch.no_grad():
                 for parameter in model.parameters():
                     parameter.zero_()
 
-            _, accuracy = run_stage1_epoch(
+            _, accuracy, kanji_accuracy = run_stage1_epoch(
                 model,
                 loader,
                 None,
@@ -228,6 +317,7 @@ class TwoStageBaselineTests(unittest.TestCase):
             )
 
             self.assertEqual(accuracy, 0.5)
+            self.assertEqual(kanji_accuracy, 0.5)
 
     def test_stage2_epoch_returns_slot_accuracy_and_image_exact_match(self) -> None:
         class FixedModel:
@@ -248,13 +338,14 @@ class TwoStageBaselineTests(unittest.TestCase):
             "image_path": ["same-image.png", "same-image.png"],
         }
 
-        loss, slot_accuracy, exact_match = run_stage2_epoch(
+        loss, slot_accuracy, exact_match, focused_accuracy = run_stage2_epoch(
             FixedModel(), [batch], None, torch.device("cpu")
         )
 
         self.assertGreater(loss, 0.0)
         self.assertEqual(slot_accuracy, 1.0)
         self.assertEqual(exact_match, 1.0)
+        self.assertEqual(focused_accuracy, 1.0)
 
     def test_oracle_evaluation_metrics_and_labnote_yaml(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -307,6 +398,7 @@ class TwoStageBaselineTests(unittest.TestCase):
             data_summary = {"split_classes": {"train": 2, "test": 1}, "split_samples": {"train": 8, "test": 2}}
             payload = build_labnote_payload(config, metrics, "baseline-test", Path("best.pt"), data_summary)
             self.assertEqual(payload["experiment"]["code"], "baseline-test")
+            self.assertIsInstance(payload["experiment"]["date"], date)
             self.assertEqual(payload["conditions"]["train_classes"], 2)
             self.assertEqual(payload["conditions"]["test_classes"], 1)
             self.assertTrue(all("key" in item and isinstance(item["value"], float) for item in payload["metrics"]))
