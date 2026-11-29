@@ -41,7 +41,7 @@ STAGE2_METRIC_KEYS = (
 
 
 def evaluation_strata(record: dict[str, Any], training_components: set[str]) -> set[str]:
-    """Return the overlapping headline and v4 strata for one character record."""
+    """Return the headline and mutually exclusive v4 strata for one record."""
     if not record.get("has_ids", False):
         return {"kana"}
 
@@ -55,11 +55,11 @@ def evaluation_strata(record: dict[str, Any], training_components: set[str]) -> 
         depth_prefix = "depth1" if depth == 1 else "depth2plus"
         if known and all(known):
             novelty = "all_known"
-            strata.add(f"{depth_prefix}_{novelty}")
+        elif known and any(known):
+            novelty = "partial_unseen"
         else:
-            strata.add(f"{depth_prefix}_any_unseen")
-            if known and not any(known):
-                strata.add(f"{depth_prefix}_all_unseen")
+            novelty = "all_unseen"
+        strata.add(f"{depth_prefix}_{novelty}")
     return strata
 
 
@@ -311,8 +311,8 @@ def _stratified_metrics(
     training_components = {part for record in training_records for part in record["components"]}
     names = (
         "kana", "kanji", "depth0_kanji_seen", "depth0_kanji_unseen",
-        "depth1_all_known", "depth1_any_unseen", "depth1_all_unseen",
-        "depth2plus_all_known", "depth2plus_any_unseen", "depth2plus_all_unseen",
+        "depth1_all_known", "depth1_partial_unseen", "depth1_all_unseen",
+        "depth2plus_all_known", "depth2plus_partial_unseen", "depth2plus_all_unseen",
     )
     oracle_by_path = {row["image_path"]: row for row in oracle_rows}
     e2e_by_path = {row["image_path"]: row for row in e2e_rows}

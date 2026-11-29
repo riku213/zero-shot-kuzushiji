@@ -50,11 +50,14 @@ class TwoStageBaselineTests(unittest.TestCase):
             ({"char": "あ", "has_ids": False, "depth": 0, "components": ["あ"]}, {"kana"}),
             ({"char": "木", "has_ids": True, "depth": 0, "components": ["木"]}, {"kanji", "depth0_kanji_seen"}),
             ({"char": "水", "has_ids": True, "depth": 0, "components": ["水"]}, {"kanji", "depth0_kanji_unseen"}),
-            ({"char": "明", "has_ids": True, "depth": 1, "components": ["日", "月"]}, {"kanji", "depth1_any_unseen"}),
+            (
+                {"char": "明", "has_ids": True, "depth": 1, "components": ["日", "月"]},
+                {"kanji", "depth1_partial_unseen"},
+            ),
             ({"char": "休", "has_ids": True, "depth": 1, "components": ["木", "日"]}, {"kanji", "depth1_all_known"}),
             (
                 {"char": "𠮷", "has_ids": True, "depth": 2, "components": ["𠮷", "𠮷"]},
-                {"kanji", "depth2plus_any_unseen", "depth2plus_all_unseen"},
+                {"kanji", "depth2plus_all_unseen"},
             ),
         ]
 
@@ -75,10 +78,48 @@ class TwoStageBaselineTests(unittest.TestCase):
             [{"char": "木", "components": ["木"]}, {"char": "日", "components": ["日"]}],
         )
 
-        self.assertEqual(metrics["depth1_any_unseen"]["classes"], 1)
-        self.assertEqual(metrics["depth1_any_unseen"]["samples"], 1)
-        self.assertEqual(metrics["depth1_any_unseen"]["stage1.skeleton_accuracy"], 100.0)
-        self.assertEqual(metrics["depth1_any_unseen"]["char.accuracy_e2e"], 100.0)
+        self.assertEqual(metrics["depth1_partial_unseen"]["classes"], 1)
+        self.assertEqual(metrics["depth1_partial_unseen"]["samples"], 1)
+        self.assertEqual(metrics["depth1_partial_unseen"]["stage1.skeleton_accuracy"], 100.0)
+        self.assertEqual(metrics["depth1_partial_unseen"]["char.accuracy_e2e"], 100.0)
+
+    def test_component_novelty_strata_are_exclusive_and_partition_each_depth(self) -> None:
+        training_components = {"木", "日"}
+        records = []
+        for depth, prefix in ((1, "depth1"), (2, "depth2plus")):
+            records.extend(
+                [
+                    {"image_path": f"{prefix}-known.png", "char": f"K{depth}", "depth": depth,
+                     "has_ids": True, "components": ["木", "日"], "skeleton": [],
+                     "slot_count": 2, "correct_slots": 2, "slot_exact": True,
+                     "character_correct": True, "dictionary_hit": True},
+                    {"image_path": f"{prefix}-partial.png", "char": f"P{depth}", "depth": depth,
+                     "has_ids": True, "components": ["木", "月"], "skeleton": [],
+                     "slot_count": 2, "correct_slots": 1, "slot_exact": False,
+                     "character_correct": False, "dictionary_hit": False},
+                    {"image_path": f"{prefix}-unseen.png", "char": f"U{depth}", "depth": depth,
+                     "has_ids": True, "components": ["月", "火"], "skeleton": [],
+                     "slot_count": 2, "correct_slots": 0, "slot_exact": False,
+                     "character_correct": False, "dictionary_hit": False},
+                ]
+            )
+        e2e_rows = [
+            {"image_path": row["image_path"], "char": row["char"],
+             "character_correct": row["character_correct"], "dictionary_hit": row["dictionary_hit"]}
+            for row in records
+        ]
+        strata = _stratified_metrics(records, e2e_rows, {}, [{"components": ["木", "日"]}])
+
+        for prefix in ("depth1", "depth2plus"):
+            categories = ("all_known", "partial_unseen", "all_unseen")
+            self.assertEqual(
+                sum(strata[f"{prefix}_{category}"]["classes"] for category in categories), 3
+            )
+            self.assertEqual(
+                sum(strata[f"{prefix}_{category}"]["samples"] for category in categories), 3
+            )
+        self.assertEqual(evaluation_strata(records[2], training_components), {"kanji", "depth1_all_unseen"})
+        self.assertEqual(evaluation_strata(records[1], training_components), {"kanji", "depth1_partial_unseen"})
 
     def test_end_to_end_uses_predicted_skeleton_and_reports_character_accuracy(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

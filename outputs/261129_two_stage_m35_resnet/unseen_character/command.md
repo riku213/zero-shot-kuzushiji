@@ -2,7 +2,7 @@
 
 マイルストーン3.5では、Stage 1分類器をtorchvision ResNet-18（ImageNet事前学習あり、layer4特徴）へ統一する。データ対象、seed=42、unseen_character分割、0.8/0.1/0.1の比率、Stage 2の条件はマイルストーン3本番configを維持する。分割クラス一覧は`split_manifest.json`へ保存される。
 
-評価では新しいStage 1 checkpointと、再学習しない既存Stage 2 checkpoint `outputs/261125_two_stage_m3_full/unseen_character/stage2/best.pt`を使用する。`evaluation.json`には従来の全体・深さ別集計に加え、漢字のみのヘッドライン、深さ0漢字の部品既知性、深さ1/2以上の部品新規性（all_known / any_unseen / all_unseen）、oracle文字精度、end-to-end文字精度を出力する。result YAMLも評価と同時に生成する。
+評価では新しいStage 1 checkpointと、再学習しない既存Stage 2 checkpoint `outputs/261125_two_stage_m3_full/unseen_character/stage2/best.pt`を使用する。`evaluation.json`には従来の全体・深さ別集計に加え、漢字のみのヘッドライン、深さ0漢字の部品既知性、深さ1/2以上の部品新規性（all_known / partial_unseen / all_unseen）、oracle文字精度、end-to-end文字精度を出力する。result YAMLも評価と同時に生成する。
 
 以下をGit Bashでリポジトリルートから順に実行する。学習・評価はこの手順を実行した時点で開始する。
 
