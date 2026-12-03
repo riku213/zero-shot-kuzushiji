@@ -20,10 +20,14 @@ from src.two_stage.data.pipeline import (
     split_records,
 )
 from src.two_stage.evaluate import (
+    _metric_pack,
+    _position_metrics,
     _stratified_metrics,
     build_labnote_payload,
+    classify_slot_positions,
     evaluate_end_to_end,
     evaluate_oracle,
+    evaluation_payload,
     evaluation_strata,
     _e2e_metric_pack,
 )
@@ -39,11 +43,72 @@ from src.two_stage.models.stage2_filler import (
     VisionTransformerEncoder,
     slot_only_cross_entropy,
 )
-from src.two_stage.pipeline.reconstruct import ReverseIDSIndex
+from src.two_stage.pipeline.reconstruct import ReverseIDSIndex, tree_to_slot_positions
 from structured_codebook import IDSNode, parse_ids_expression
 
 
 class TwoStageBaselineTests(unittest.TestCase):
+    def test_position_novelty_partitions_all_known_characters(self) -> None:
+        training_records = [
+            {"components": ["木", "日"], "slot_positions": ["⿰:0", "⿰:1"]}
+        ]
+        self.assertEqual(
+            classify_slot_positions(
+                ["木", "日", "月"], ["⿱:0", "⿰:1", "⿰:2"],
+                {"木", "日"}, {("木", "⿰:0"), ("日", "⿰:1")},
+            ),
+            ["position_novel", "position_known", "component_unknown"],
+        )
+        rows = [
+            {
+                "image_path": "novel.png", "char": "明", "depth": 1, "has_ids": True,
+                "components": ["木", "日"], "slot_positions": ["⿱:0", "⿰:1"],
+                "predicted_components": ["木", "日"], "character_correct": True,
+            },
+            {
+                "image_path": "known.png", "char": "休", "depth": 1, "has_ids": True,
+                "components": ["木", "日"], "slot_positions": ["⿰:0", "⿰:1"],
+                "predicted_components": ["木", "日"], "character_correct": True,
+            },
+        ]
+        e2e_rows = [
+            {"image_path": "novel.png", "character_correct": False},
+            {"image_path": "known.png", "character_correct": True},
+        ]
+        metrics = _position_metrics(rows, e2e_rows, training_records)
+
+        self.assertEqual(metrics["characters"]["depth1_pos_known"]["samples"], 1)
+        self.assertEqual(metrics["characters"]["depth1_pos_novel"]["samples"], 1)
+        self.assertEqual(
+            metrics["characters"]["depth1_pos_known"]["samples"]
+            + metrics["characters"]["depth1_pos_novel"]["samples"],
+            2,
+        )
+        self.assertEqual(
+            metrics["characters"]["depth1_pos_known"]["classes"]
+            + metrics["characters"]["depth1_pos_novel"]["classes"],
+            2,
+        )
+        self.assertEqual(metrics["slots"]["kanji"]["position_novel"]["slots"], 1)
+
+    def test_gzsl_pool_metrics_are_sample_weighted_and_rows_are_opt_in(self) -> None:
+        seen_rows = [
+            {"char": "日", "slot_count": 1, "correct_slots": 1, "slot_exact": True,
+             "character_correct": True, "dictionary_hit": True}
+        ]
+        unseen_rows = [
+            {"char": char, "slot_count": 1, "correct_slots": 0, "slot_exact": False,
+             "character_correct": False, "dictionary_hit": False}
+            for char in ("木", "水", "火")
+        ]
+        pooled = _metric_pack(seen_rows + unseen_rows)
+        without_rows = evaluation_payload({}, {}, seen_rows, [], include_sample_records=False)
+        with_rows = evaluation_payload({}, {}, seen_rows, [], include_sample_records=True)
+
+        self.assertEqual(pooled["stage2.slot_accuracy"], 25.0)
+        self.assertNotIn("sample_records", without_rows)
+        self.assertIn("sample_records", with_rows)
+
     def test_evaluation_strata_distinguishes_kana_and_component_novelty(self) -> None:
         training_components = {"木", "日"}
         records = [
@@ -155,6 +220,25 @@ class TwoStageBaselineTests(unittest.TestCase):
 
         self.assertEqual(manifest["classes"]["train"], ["U+65E5", "U+6728"])
         self.assertEqual(manifest["seed"], 42)
+
+    def test_split_manifest_reports_seen_classes_as_train_subset(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manifest_path = Path(temp_dir) / "split_manifest.json"
+            write_split_manifest(
+                manifest_path,
+                {
+                    "train": [{"char": "日"}, {"char": "木"}],
+                    "validation": [],
+                    "test": [{"char": "水"}],
+                    "test_seen": [{"char": "日"}],
+                },
+                seed=42,
+                split_mode="unseen_character_gzsl",
+            )
+            manifest = __import__("json").loads(manifest_path.read_text(encoding="utf-8"))
+
+        self.assertTrue(manifest["test_seen"]["classes_match_train"])
+        self.assertEqual(manifest["test_seen"]["samples"], 1)
 
     def test_filled_marker_instances_expand_by_slot_without_component_inputs(self) -> None:
         record = {
@@ -293,6 +377,15 @@ class TwoStageBaselineTests(unittest.TestCase):
         self.assertEqual(effective.symbol, node.symbol)
         self.assertEqual(effective.children, node.children)
         self.assertFalse(resolved)
+    def test_slot_position_keys_detect_left_right_reversal(self) -> None:
+        left_right = parse_ids_expression("⿰木日")
+        reversed_tree = parse_ids_expression("⿰日木")
+        train_positions = set(zip(["木", "日"], tree_to_slot_positions(left_right)))
+        test_pairs = list(zip(["日", "木"], tree_to_slot_positions(reversed_tree)))
+        labels = ["position_known" if pair in train_positions else "position_novel" for pair in test_pairs]
+
+        self.assertEqual(tree_to_slot_positions(left_right), ["⿰:0", "⿰:1"])
+        self.assertEqual(labels, ["position_novel", "position_novel"])
 
     def test_split_is_deterministic_and_keeps_each_class_in_training(self) -> None:
         records = [
@@ -323,6 +416,29 @@ class TwoStageBaselineTests(unittest.TestCase):
                          {record["sample"] for record in records})
         self.assertEqual({name: len(chars) for name, chars in class_sets.items()},
                          {"train": 8, "validation": 1, "test": 1})
+
+    def test_gzsl_split_preserves_class_assignment_and_holds_out_seen_samples(self) -> None:
+        records = [
+            {"char": chr(0x4E00 + class_index), "image_path": f"{class_index}/{sample_index}.png"}
+            for class_index in range(10)
+            for sample_index in range(20)
+        ]
+        unseen = split_records(records, 0.8, 0.1, 21, "unseen_character")
+        first = split_records(records, 0.8, 0.1, 21, "unseen_character_gzsl", 0.1)
+        second = split_records(records, 0.8, 0.1, 21, "unseen_character_gzsl", 0.1)
+
+        for split_name in ("train", "validation", "test"):
+            self.assertEqual(
+                {row["char"] for row in first[split_name]},
+                {row["char"] for row in unseen[split_name]},
+            )
+            self.assertEqual(first[split_name], second[split_name])
+        train_paths = {row["image_path"] for row in first["train"]}
+        seen_paths = {row["image_path"] for row in first["test_seen"]}
+        original_seen_paths = {row["image_path"] for row in unseen["train"]}
+        self.assertFalse(train_paths & seen_paths)
+        self.assertEqual(train_paths | seen_paths, original_seen_paths)
+        self.assertEqual(len(seen_paths), len(original_seen_paths) // 10)
 
     def test_stage1_validation_counts_unseen_skeletons_as_incorrect(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -419,7 +535,7 @@ class TwoStageBaselineTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
 
             config = {
-                "experiment": {"split": "random", "title": "test", "train_ratio": 0.6, "validation_ratio": 0.2},
+                "experiment": {"split": "unseen_character_gzsl", "title": "test", "train_ratio": 0.6, "validation_ratio": 0.2},
                 "stage1": {"epochs": 1, "learning_rate": 0.001},
                 "stage2": {
                     "input_mode": "filled_marker",
@@ -436,13 +552,37 @@ class TwoStageBaselineTests(unittest.TestCase):
                     "patch_size": 16,
                 },
             }
+            metrics["strata"] = {"kanji": {"classes": 1, "samples": 1, **metrics["overall"]}}
+            metrics["seen_character"] = {
+                "kanji": {"classes": 1, "samples": 1, "char.accuracy_e2e": 100.0}
+            }
+            metrics["gzsl"] = {
+                "kanji": {"classes": 2, "samples": 2, "char.accuracy_oracle": 50.0}
+            }
+            metrics["position"] = {
+                "slots": {
+                    "kanji": {
+                        "position_novel": {"slots": 1, "stage2.slot_accuracy": 0.0}
+                    }
+                },
+                "characters": {},
+            }
             data_summary = {"split_classes": {"train": 2, "test": 1}, "split_samples": {"train": 8, "test": 2}}
             payload = build_labnote_payload(config, metrics, "baseline-test", Path("best.pt"), data_summary)
             self.assertEqual(payload["experiment"]["code"], "baseline-test")
             self.assertIsInstance(payload["experiment"]["date"], date)
             self.assertEqual(payload["conditions"]["train_classes"], 2)
             self.assertEqual(payload["conditions"]["test_classes"], 1)
-            self.assertTrue(all("key" in item and isinstance(item["value"], float) for item in payload["metrics"]))
+            self.assertTrue(
+                all(
+                    "key" in item and isinstance(item["value"], (int, float))
+                    for item in payload["metrics"]
+                )
+            )
+            metric_keys = {item["key"] for item in payload["metrics"]}
+            self.assertIn("unseen_character.position_novel.stage2.slot_accuracy", metric_keys)
+            self.assertIn("seen_character.kanji.char.accuracy_e2e", metric_keys)
+            self.assertIn("gzsl.kanji.char.accuracy_oracle", metric_keys)
 
 
 class _FixedSlotModel:

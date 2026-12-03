@@ -92,6 +92,21 @@ def tree_to_skeleton_components(tree: IDSNode) -> tuple[list[str], list[str]]:
     return skeleton, components
 
 
+def tree_to_slot_positions(tree: IDSNode) -> list[str]:
+    """Return each leaf's immediate parent-operator/child-index key in slot order."""
+    positions: list[str] = []
+
+    def visit(node: IDSNode, parent: str = "ROOT", child_index: int = 0) -> None:
+        if node.symbol not in STRUCTURE_SET:
+            positions.append(f"{parent}:{child_index}")
+            return
+        for index, child in enumerate(node.children):
+            visit(child, node.symbol, index)
+
+    visit(tree)
+    return positions
+
+
 def restore_ids(skeleton: Iterable[str], components: Iterable[str]) -> str:
     skeleton_tokens = list(skeleton)
     component_tokens = list(components)

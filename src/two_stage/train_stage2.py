@@ -97,7 +97,7 @@ def main() -> None:
         resolve_path(data_config["render_metadata"]),
         resolve_path(data_config["image_root"]),
     )
-    all_records = [record for split in splits.values() for record in split]
+    all_records = [record for split_name, split in splits.items() if split_name != "test_seen" for record in split]
     input_vocab, component_vocab = stage2_vocabularies(leaf_set, all_records)
     pad_id = input_vocab["<PAD>"]
     max_skeleton_length = max(len(record["skeleton"]) for record in all_records)

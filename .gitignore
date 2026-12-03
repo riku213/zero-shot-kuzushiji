@@ -12,6 +12,11 @@ outputs/261129_two_stage_m35_resnet/*
 !outputs/261129_two_stage_m35_resnet/unseen_character/
 outputs/261129_two_stage_m35_resnet/unseen_character/*
 !outputs/261129_two_stage_m35_resnet/unseen_character/command.md
+!outputs/261203_two_stage_m36_gzsl/
+outputs/261203_two_stage_m36_gzsl/*
+!outputs/261203_two_stage_m36_gzsl/unseen_character/
+outputs/261203_two_stage_m36_gzsl/unseen_character/*
+!outputs/261203_two_stage_m36_gzsl/unseen_character/command.md
 wandb/
 tmp_test_check/
 AGENTS.md

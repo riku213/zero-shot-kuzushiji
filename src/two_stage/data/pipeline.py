@@ -14,7 +14,12 @@ from torch.utils.data import Dataset
 
 from src.fare_pipeline import merge_ids_entries, read_ids_entries
 from src.structured_codebook import IDSNode, STRUCTURE_ARITY, STRUCTURE_SET, canonical_ids, parse_ids_expression
-from src.two_stage.pipeline.reconstruct import SLOT, ReverseIDSIndex, tree_to_skeleton_components
+from src.two_stage.pipeline.reconstruct import (
+    SLOT,
+    ReverseIDSIndex,
+    tree_to_skeleton_components,
+    tree_to_slot_positions,
+)
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
@@ -182,6 +187,7 @@ def prepare_class_records(
             continue
         class_trees[character] = effective_tree
         skeleton, components = tree_to_skeleton_components(effective_tree)
+        slot_positions = tree_to_slot_positions(effective_tree)
         image_paths = sorted(
             path
             for class_dir in class_dirs[character]
@@ -201,6 +207,7 @@ def prepare_class_records(
                     "ids_full": "".join(_tree_to_ids(effective_tree)),
                     "skeleton": skeleton,
                     "components": components,
+                    "slot_positions": slot_positions,
                     "depth": depth,
                 }
             )
@@ -221,6 +228,7 @@ def split_records(
     validation_ratio: float,
     seed: int,
     split_mode: str = "random",
+    seen_test_ratio: float = 0.1,
 ) -> dict[str, list[dict[str, Any]]]:
     if train_ratio <= 0 or validation_ratio < 0 or train_ratio + validation_ratio >= 1:
         raise ValueError("Split ratios must satisfy train > 0, validation >= 0, and train + validation < 1.")
@@ -229,7 +237,9 @@ def split_records(
         by_character[record["char"]].append(record)
     rng = random.Random(seed)
     splits = {"train": [], "validation": [], "test": []}
-    if split_mode == "unseen_character":
+    if split_mode in {"unseen_character", "unseen_character_gzsl"}:
+        if split_mode == "unseen_character_gzsl" and not 0 <= seen_test_ratio < 1:
+            raise ValueError("seen_test_ratio must satisfy 0 <= ratio < 1.")
         characters = sorted(by_character, key=ord)
         rng.shuffle(characters)
         ratios = (train_ratio, validation_ratio, 1.0 - train_ratio - validation_ratio)
@@ -255,6 +265,24 @@ def split_records(
             splits[split_name].extend(
                 record for character in group for record in by_character[character]
             )
+        if split_mode == "unseen_character_gzsl":
+            splits["test_seen"] = []
+            seen_rng = random.Random(seed)
+            train_characters = sorted({record["char"] for record in splits["train"]}, key=ord)
+            held_out_paths: set[str] = set()
+            for character in train_characters:
+                samples = sorted(by_character[character], key=lambda record: record["image_path"])
+                seen_rng.shuffle(samples)
+                holdout_count = int(len(samples) * seen_test_ratio)
+                if seen_test_ratio > 0 and len(samples) > 1:
+                    holdout_count = max(1, holdout_count)
+                holdout_count = min(holdout_count, max(0, len(samples) - 1))
+                held_out = samples[:holdout_count]
+                held_out_paths.update(record["image_path"] for record in held_out)
+                splits["test_seen"].extend(held_out)
+            splits["train"] = [
+                record for record in splits["train"] if record["image_path"] not in held_out_paths
+            ]
         return splits
     if split_mode != "random":
         raise ValueError(f"Unsupported split mode: {split_mode}")
@@ -298,6 +326,7 @@ def expand_filled_marker_instances(
                 "char": record["char"],
                 "depth": record["depth"],
                 "has_ids": record.get("has_ids", True),
+                "position_key": record.get("slot_positions", ["ROOT:0"] * len(record["components"]))[slot_index],
                 "slot_index": slot_index,
                 "num_slots": len(slot_positions),
             }

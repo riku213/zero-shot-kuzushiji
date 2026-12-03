@@ -63,6 +63,23 @@ def evaluation_strata(record: dict[str, Any], training_components: set[str]) -> 
     return strata
 
 
+def classify_slot_positions(
+    components: list[str], slot_positions: list[str],
+    training_components: set[str], training_positions: set[tuple[str, str]],
+) -> list[str]:
+    if len(components) != len(slot_positions):
+        raise ValueError("Every component must have exactly one slot position key.")
+    labels = []
+    for component, position in zip(components, slot_positions):
+        if component not in training_components:
+            labels.append("component_unknown")
+        elif (component, position) in training_positions:
+            labels.append("position_known")
+        else:
+            labels.append("position_novel")
+    return labels
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate oracle skeleton and slot-filling checkpoints.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -152,6 +169,8 @@ def evaluate_oracle(
                 "has_ids": bool(batch.get("has_ids", [True])[0]),
                 "skeleton": skeleton,
                 "components": components,
+                "slot_positions": [tokens[0] for tokens in batch["slot_positions"]]
+                if batch.get("slot_positions") else ["ROOT:0"] * len(components),
                 "slot_count": len(components),
                 "correct_slots": sum(left == right for left, right in zip(predicted, components)),
                 "slot_exact": predicted == components,
@@ -297,6 +316,8 @@ def evaluate_end_to_end(
                 "predicted_skeleton": skeleton,
                 "predicted_components": predicted_components,
                 "target_components": [tokens[0] for tokens in batch["components"]],
+                "slot_positions": [tokens[0] for tokens in batch["slot_positions"]]
+                if batch.get("slot_positions") else ["ROOT:0"] * len(batch["components"]),
             }
         )
     return rows
@@ -333,6 +354,95 @@ def _stratified_metrics(
         packed["dict.hit_rate_e2e"] = 100.0 * sum(row["dictionary_hit"] for row in e2e) / max(1, len(e2e))
         result[name] = packed
     return result
+
+
+def _position_metrics(
+    oracle_rows: list[dict[str, Any]],
+    e2e_rows: list[dict[str, Any]],
+    training_records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    training_components = {part for record in training_records for part in record["components"]}
+    training_positions = {
+        (component, position)
+        for record in training_records
+        for component, position in zip(
+            record["components"], record.get("slot_positions", ["ROOT:0"] * len(record["components"]))
+        )
+    }
+    e2e_by_path = {row["image_path"]: row for row in e2e_rows}
+    aggregate_groups = ("kanji", "depth0", "depth1", "depth2plus")
+    position_labels = ("position_known", "position_novel", "component_unknown")
+    position_groups: dict[str, dict[str, list[bool]]] = {
+        group: {label: [] for label in position_labels} for group in aggregate_groups
+    }
+    character_groups: dict[str, list[dict[str, Any]]] = {
+        "depth1_pos_known": [], "depth1_pos_novel": [],
+        "depth2plus_pos_known": [], "depth2plus_pos_novel": [],
+    }
+    for row in oracle_rows:
+        labels = classify_slot_positions(
+            row["components"], row.get("slot_positions", ["ROOT:0"] * len(row["components"])),
+            training_components, training_positions,
+        )
+        correct = [left == right for left, right in zip(row["predicted_components"], row["components"])]
+        e2e = e2e_by_path.get(row["image_path"])
+        groups = []
+        depth = int(row["depth"])
+        depth_group = "depth0" if depth == 0 else "depth1" if depth == 1 else "depth2plus"
+        if row.get("has_ids", False):
+            groups.extend(("kanji", depth_group))
+        for label, is_correct in zip(labels, correct):
+            for group in groups:
+                position_groups[group][label].append(is_correct)
+        if row.get("has_ids", False) and depth >= 1 and all(
+            component in training_components for component in row["components"]
+        ):
+            prefix = "depth1" if depth == 1 else "depth2plus"
+            novel = "position_novel" in labels
+            character_groups[f"{prefix}_pos_{'novel' if novel else 'known'}"].append(
+                {**row, "e2e_correct": bool(e2e and e2e["character_correct"])}
+            )
+
+    slots = {
+        group: {
+            label: {
+                "slots": len(values),
+                "stage2.slot_accuracy": 100.0 * sum(values) / max(1, len(values)),
+            }
+            for label, values in labels.items()
+        }
+        for group, labels in position_groups.items()
+    }
+    characters = {
+        group: {
+            "classes": len({row["char"] for row in rows}),
+            "samples": len(rows),
+            "char.accuracy_oracle": 100.0 * sum(row["character_correct"] for row in rows) / max(1, len(rows)),
+            "char.accuracy_e2e": 100.0 * sum(row["e2e_correct"] for row in rows) / max(1, len(rows)),
+        }
+        for group, rows in character_groups.items()
+    }
+    return {"slots": slots, "characters": characters}
+
+
+def evaluation_payload(
+    metrics: dict[str, Any],
+    data_summary: dict[str, Any],
+    oracle_rows: list[dict[str, Any]],
+    e2e_rows: list[dict[str, Any]],
+    seen_oracle_rows: list[dict[str, Any]] | None = None,
+    seen_e2e_rows: list[dict[str, Any]] | None = None,
+    include_sample_records: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"metrics": metrics, "data": data_summary}
+    if include_sample_records:
+        sample_records = {"unseen_oracle": oracle_rows, "unseen_end_to_end": e2e_rows}
+        if seen_oracle_rows is not None:
+            sample_records["seen_oracle"] = seen_oracle_rows
+        if seen_e2e_rows is not None:
+            sample_records["seen_end_to_end"] = seen_e2e_rows
+        payload["sample_records"] = sample_records
+    return payload
 
 
 def _flatten_labnote_metrics(metrics: dict[str, Any], split_name: str = "random") -> list[dict[str, Any]]:
@@ -374,6 +484,38 @@ def _flatten_labnote_metrics(metrics: dict[str, Any], split_name: str = "random"
                 {
                     "key": f"{split_name}.{stratum}.{key}",
                     "value": round(float(packed.get(key, 0)), 2),
+                    "unit": "count" if key in {"classes", "samples"} else "%",
+                }
+            )
+    for split_key in ("seen_character", "gzsl"):
+        split_metrics = metrics.get(split_key)
+        if not split_metrics:
+            continue
+        for group, packed in split_metrics.items():
+            for key, value in packed.items():
+                if key in {"samples", "classes"} or isinstance(value, (int, float)):
+                    flat.append(
+                        {
+                            "key": f"{split_key}.{group}.{key}",
+                            "value": round(float(value), 2),
+                            "unit": "count" if key in {"samples", "classes"} else "%",
+                        }
+                    )
+    for aggregate, categories in metrics.get("position", {}).get("slots", {}).items():
+        for category, packed in categories.items():
+            prefix = f"{split_name}.{aggregate}." if aggregate != "kanji" else f"{split_name}."
+            flat.extend(
+                [
+                    {"key": f"{prefix}{category}.stage2.slot_accuracy", "value": round(float(packed["stage2.slot_accuracy"]), 2), "unit": "%"},
+                    {"key": f"{prefix}{category}.slots", "value": int(packed["slots"]), "unit": "count"},
+                ]
+            )
+    for group, packed in metrics.get("position", {}).get("characters", {}).items():
+        for key in ("classes", "samples", "char.accuracy_oracle", "char.accuracy_e2e"):
+            flat.append(
+                {
+                    "key": f"{split_name}.{group}.{key}",
+                    "value": round(float(packed[key]), 2),
                     "unit": "count" if key in {"classes", "samples"} else "%",
                 }
             )
@@ -424,6 +566,7 @@ def build_labnote_payload(
             "train_samples": (data_summary or {}).get("split_samples", {}).get("train"),
             "validation_samples": (data_summary or {}).get("split_samples", {}).get("validation"),
             "test_samples": metrics["overall"]["samples"],
+            "test_seen_samples": (data_summary or {}).get("split_samples", {}).get("test_seen", 0),
             "oracle_skeleton": True,
         },
         "params": {
@@ -442,7 +585,12 @@ def build_labnote_payload(
             "decoder_layers": stage_config["decoder_layers"],
             "patch_size": stage_config["patch_size"],
         },
-        "metrics": _flatten_labnote_metrics(metrics, str(experiment_config["split"])),
+        "metrics": _flatten_labnote_metrics(
+            metrics,
+            "unseen_character"
+            if str(experiment_config["split"]) == "unseen_character_gzsl"
+            else str(experiment_config["split"]),
+        ),
     }
     serialized = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
     round_trip = yaml.safe_load(serialized)
@@ -490,6 +638,8 @@ def main() -> None:
         raise FileNotFoundError(f"Stage 2 checkpoint not found: {checkpoint_path}")
     device = torch.device(args.device)
     model, vocabularies = load_stage2_checkpoint(checkpoint_path, device)
+    if not splits["test"]:
+        raise ValueError("Evaluation test split is empty.")
     metrics, rows = evaluate_oracle(
         model,
         splits["test"],
@@ -499,22 +649,71 @@ def main() -> None:
         int(config["data"]["image_size"]),
         device,
     )
-    if not splits["test"]:
-        raise ValueError("Evaluation test split is empty.")
-    stage1_predictions: dict[str, list[str]] = {}
-    e2e_rows: list[dict[str, Any]] = []
     stage1_path = args.stage1_checkpoint or output_dir / "stage1" / "best.pt"
-    if stage1_path.is_file():
-        metrics["stage1"], stage1_predictions = evaluate_stage1_checkpoint(
-            stage1_path, splits["test"], int(config["data"]["image_size"]), device
-        )
-        e2e_rows = evaluate_end_to_end(
-            model, splits["test"], stage1_predictions, reverse_index,
+    if not stage1_path.is_file():
+        raise FileNotFoundError(f"Stage 1 checkpoint not found: {stage1_path}")
+    metrics["stage1"], stage1_predictions = evaluate_stage1_checkpoint(
+        stage1_path, splits["test"], int(config["data"]["image_size"]), device
+    )
+    e2e_rows = evaluate_end_to_end(
+        model, splits["test"], stage1_predictions, reverse_index,
+        vocabularies["input_vocab"], vocabularies["component_vocab"],
+        int(config["data"]["image_size"]), device,
+    )
+    metrics["end_to_end"] = _e2e_metric_pack(e2e_rows)
+    metrics["strata"] = _stratified_metrics(rows, e2e_rows, stage1_predictions, splits["train"])
+    metrics["position"] = _position_metrics(rows, e2e_rows, splits["train"])
+
+    seen_rows: list[dict[str, Any]] = []
+    seen_e2e_rows: list[dict[str, Any]] = []
+    if "test_seen" in splits:
+        _, seen_rows = evaluate_oracle(
+            model, splits["test_seen"], reverse_index,
             vocabularies["input_vocab"], vocabularies["component_vocab"],
             int(config["data"]["image_size"]), device,
         )
-        metrics["end_to_end"] = _e2e_metric_pack(e2e_rows)
-    metrics["strata"] = _stratified_metrics(rows, e2e_rows, stage1_predictions, splits["train"])
+        seen_stage1, seen_predictions = evaluate_stage1_checkpoint(
+            stage1_path, splits["test_seen"], int(config["data"]["image_size"]), device
+        )
+        seen_e2e_rows = evaluate_end_to_end(
+            model, splits["test_seen"], seen_predictions, reverse_index,
+            vocabularies["input_vocab"], vocabularies["component_vocab"],
+            int(config["data"]["image_size"]), device,
+        )
+        seen_kanji_rows = [row for row in seen_rows if row["has_ids"]]
+        seen_e2e_by_path = {row["image_path"]: row for row in seen_e2e_rows}
+        seen_metrics: dict[str, dict[str, Any]] = {}
+        for group, selected_rows in {
+            "kanji": seen_kanji_rows,
+            "kana": [row for row in seen_rows if not row["has_ids"]],
+            **{
+                depth_name: [row for row in seen_kanji_rows if predicate(row["depth"])]
+                for depth_name, predicate in DEPTH_BUCKETS.items()
+            },
+        }.items():
+            selected_paths = {row["image_path"] for row in selected_rows}
+            selected_e2e = [row for row in seen_e2e_rows if row["image_path"] in selected_paths]
+            correct_stage1 = sum(
+                seen_predictions[row["image_path"]] == row["skeleton"] for row in selected_rows
+            )
+            seen_metrics[group] = {
+                **_metric_pack(selected_rows),
+                "stage1.skeleton_accuracy": 100.0 * correct_stage1 / max(1, len(selected_rows)),
+                **_e2e_metric_pack(selected_e2e),
+            }
+        metrics["seen_character"] = seen_metrics
+
+        gzsl_oracle_rows = seen_kanji_rows + [row for row in rows if row["has_ids"]]
+        gzsl_e2e_rows = [row for row in seen_e2e_rows if row["has_ids"]] + [
+            row for row in e2e_rows if row["has_ids"]
+        ]
+        gzsl_pack = _metric_pack(gzsl_oracle_rows)
+        gzsl_pack.update(_e2e_metric_pack(gzsl_e2e_rows))
+        gzsl_correct_stage1 = sum(
+            seen_predictions[row["image_path"]] == row["skeleton"] for row in seen_kanji_rows
+        ) + sum(stage1_predictions[row["image_path"]] == row["skeleton"] for row in rows if row["has_ids"])
+        gzsl_pack["stage1.skeleton_accuracy"] = 100.0 * gzsl_correct_stage1 / max(1, len(gzsl_oracle_rows))
+        metrics["gzsl"] = {"kanji": gzsl_pack}
     experiment_id = args.experiment_id or config["tracking"].get("result_id") or f"two-stage-{date.today():%y%m%d}"
     yaml_path = args.output or config["tracking"].get("result_yaml")
     yaml_path = Path(yaml_path) if yaml_path else output_dir / f"result_{experiment_id}.yaml"
@@ -527,7 +726,15 @@ def main() -> None:
     yaml_path.write_text(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8")
     write_json(
         output_dir / "evaluation.json",
-        {"metrics": metrics, "data": data_summary, "oracle_rows": rows, "end_to_end_rows": e2e_rows},
+        evaluation_payload(
+            metrics,
+            data_summary,
+            rows,
+            e2e_rows,
+            seen_rows if "test_seen" in splits else None,
+            seen_e2e_rows if "test_seen" in splits else None,
+            bool(config.get("evaluation", {}).get("include_sample_records", False)),
+        ),
     )
     write_json(output_dir / "summary.json", {"git": git_metadata(), "data": data_summary, "metrics": metrics})
 
@@ -567,6 +774,28 @@ def main() -> None:
                     if isinstance(value, (int, float))
                 }
             )
+        if "seen_character" in metrics:
+            for group, packed in metrics["seen_character"].items():
+                flattened.update(
+                    {
+                        f"seen_character/{group}/{key}": value
+                        for key, value in packed.items()
+                        if isinstance(value, (int, float))
+                    }
+                )
+        if "gzsl" in metrics:
+            for group, packed in metrics["gzsl"].items():
+                flattened.update(
+                    {
+                        f"gzsl/{group}/{key}": value
+                        for key, value in packed.items()
+                        if isinstance(value, (int, float))
+                    }
+                )
+        for aggregate, categories in metrics["position"]["slots"].items():
+            for category, packed in categories.items():
+                flattened[f"{split_name}/position/{aggregate}/{category}/slot_accuracy"] = packed["stage2.slot_accuracy"]
+                flattened[f"{split_name}/position/{aggregate}/{category}/slots"] = packed["slots"]
         run.log(flattened)
         import wandb
 

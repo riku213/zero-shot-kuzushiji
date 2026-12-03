@@ -75,11 +75,10 @@ def prepare_data(config: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]
         float(experiment_config["validation_ratio"]),
         int(experiment_config["seed"]),
         str(experiment_config.get("split", "random")),
+        float(experiment_config.get("seen_test_ratio", 0.1)),
     )
     summary["split_samples"] = {key: len(value) for key, value in splits.items()}
-    summary["split_classes"] = {
-        key: len({record["char"] for record in value}) for key, value in splits.items()
-    }
+    summary["split_classes"] = {key: len({record["char"] for record in value}) for key, value in splits.items()}
     return splits, reverse_index, summary
 
 
@@ -156,12 +155,19 @@ def stage1_collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def write_split_manifest(path: Path, splits: dict[str, list[dict[str, Any]]], seed: int, split_mode: str) -> None:
+    train_classes = {record["char"] for record in splits.get("train", [])}
+    seen_classes = {record["char"] for record in splits.get("test_seen", [])}
     payload = {
         "seed": seed,
         "split_mode": split_mode,
         "classes": {
             name: sorted({record.get("codepoint", f"U+{ord(record['char']):04X}") for record in records})
             for name, records in splits.items()
+        },
+        "test_seen": {
+            "samples": len(splits.get("test_seen", [])),
+            "classes_match_train": seen_classes <= train_classes,
+            "note": "Held-out samples come from the training-class set." if "test_seen" in splits else None,
         },
     }
     write_json(path, payload)
