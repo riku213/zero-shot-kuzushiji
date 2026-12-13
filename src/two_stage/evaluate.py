@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 from datetime import date
 from pathlib import Path
@@ -87,6 +88,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stage2-checkpoint", type=Path, default=None)
     parser.add_argument("--experiment-id", default=None)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     return parser.parse_args()
 
@@ -165,6 +167,7 @@ def evaluate_oracle(
         rows.append(
             {
                 "char": character,
+                "codepoint": batch.get("codepoint", [f"U+{ord(character):04X}"])[0],
                 "depth": int(batch["depth"][0]),
                 "has_ids": bool(batch.get("has_ids", [True])[0]),
                 "skeleton": skeleton,
@@ -425,6 +428,140 @@ def _position_metrics(
     return {"slots": slots, "characters": characters}
 
 
+def _component_novelty_category(
+    row: dict[str, Any], training_components: set[str]
+) -> str:
+    strata = evaluation_strata(row, training_components)
+    if int(row["depth"]) == 0:
+        return "all_known" if "depth0_kanji_seen" in strata else "all_unseen"
+    for category in ("all_known", "partial_unseen", "all_unseen"):
+        if f"depth{1 if row['depth'] == 1 else '2plus'}_{category}" in strata:
+            return category
+    raise ValueError(f"Could not derive component novelty for {row['char']!r}.")
+
+
+def build_per_class_accuracy_rows(
+    oracle_rows: list[dict[str, Any]],
+    e2e_rows: list[dict[str, Any]],
+    stage1_predictions: dict[str, list[str]],
+    training_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    training_components = {part for record in training_records for part in record["components"]}
+    training_positions = {
+        (component, position)
+        for record in training_records
+        for component, position in zip(
+            record["components"], record.get("slot_positions", ["ROOT:0"] * len(record["components"]))
+        )
+    }
+    e2e_by_path = {row["image_path"]: row for row in e2e_rows}
+    by_character: dict[str, list[dict[str, Any]]] = {}
+    for row in oracle_rows:
+        if row.get("has_ids", False):
+            by_character.setdefault(row["char"], []).append(row)
+
+    class_rows = []
+    for character, rows in sorted(by_character.items(), key=lambda item: ord(item[0])):
+        first = rows[0]
+        position_labels = classify_slot_positions(
+            first["components"], first.get("slot_positions", ["ROOT:0"] * len(first["components"])),
+            training_components, training_positions,
+        )
+        slot_count = sum(row["slot_count"] for row in rows)
+        correct_slots = sum(row["correct_slots"] for row in rows)
+        stage1_correct = sum(
+            stage1_predictions.get(row["image_path"]) == row["skeleton"] for row in rows
+        )
+        e2e_correct = sum(
+            e2e_by_path.get(row["image_path"], {}).get("character_correct", False)
+            for row in rows
+        )
+        class_rows.append(
+            {
+                "character": character,
+                "codepoint": first.get("codepoint", f"U+{ord(character):04X}"),
+                "samples": len(rows),
+                "depth": first["depth"],
+                "component_novelty": _component_novelty_category(first, training_components),
+                "position_novelty": "pos_known" if position_labels and all(
+                    label == "position_known" for label in position_labels
+                ) else "pos_novel",
+                "stage1.skeleton_accuracy": 100.0 * stage1_correct / max(1, len(rows)),
+                "stage2.slot_accuracy": 100.0 * correct_slots / max(1, slot_count),
+                "char.accuracy_oracle": 100.0 * sum(row["character_correct"] for row in rows) / max(1, len(rows)),
+                "char.accuracy_e2e": 100.0 * e2e_correct / max(1, len(rows)),
+            }
+        )
+    return class_rows
+
+
+def component_frequency_band(sample_count: int) -> str:
+    if sample_count < 0:
+        raise ValueError("Component sample count cannot be negative.")
+    if sample_count == 0:
+        return "freq_unseen"
+    if sample_count < 100:
+        return "freq_1_99"
+    if sample_count < 1000:
+        return "freq_100_999"
+    return "freq_1000plus"
+
+
+def build_component_frequency_rows(
+    oracle_rows: list[dict[str, Any]], training_records: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, int | float]]]:
+    train_frequency: dict[str, int] = {}
+    for record in training_records:
+        for component in set(record["components"]):
+            train_frequency[component] = train_frequency.get(component, 0) + 1
+
+    test_classes_by_component: dict[str, set[str]] = {}
+    for record in oracle_rows:
+        if not record.get("has_ids", False):
+            continue
+        for component in set(record["components"]):
+            test_classes_by_component.setdefault(component, set()).add(record["char"])
+
+    component_rows = [
+        {
+            "component": component,
+            "train_sample_count": train_frequency.get(component, 0),
+            "unseen_test_class_count": len(test_classes),
+        }
+        for component, test_classes in sorted(
+            test_classes_by_component.items(), key=lambda item: ord(item[0])
+        )
+    ]
+
+    band_counts: dict[str, list[int]] = {
+        band: [0, 0] for band in ("freq_unseen", "freq_1_99", "freq_100_999", "freq_1000plus")
+    }
+    for record in oracle_rows:
+        if not record.get("has_ids", False):
+            continue
+        for component, predicted in zip(record["components"], record["predicted_components"]):
+            correct, total = band_counts[component_frequency_band(train_frequency.get(component, 0))]
+            band_counts[component_frequency_band(train_frequency.get(component, 0))] = [
+                correct + int(component == predicted), total + 1
+            ]
+    frequency_metrics = {
+        band: {
+            "slots": total,
+            "stage2.slot_accuracy": 100.0 * correct / max(1, total),
+        }
+        for band, (correct, total) in band_counts.items()
+    }
+    return component_rows, frequency_metrics
+
+
+def write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def evaluation_payload(
     metrics: dict[str, Any],
     data_summary: dict[str, Any],
@@ -519,6 +656,21 @@ def _flatten_labnote_metrics(metrics: dict[str, Any], split_name: str = "random"
                     "unit": "count" if key in {"classes", "samples"} else "%",
                 }
             )
+    for band, packed in metrics.get("component_frequency", {}).get("bands", {}).items():
+        flat.extend(
+            [
+                {
+                    "key": f"{split_name}.{band}.stage2.slot_accuracy",
+                    "value": round(float(packed["stage2.slot_accuracy"]), 2),
+                    "unit": "%",
+                },
+                {
+                    "key": f"{split_name}.{band}.slots",
+                    "value": int(packed["slots"]),
+                    "unit": "count",
+                },
+            ]
+        )
     keys = [item["key"] for item in flat]
     if len(keys) != len(set(keys)):
         raise ValueError("labnote metrics contains duplicate keys.")
@@ -624,7 +776,7 @@ def main() -> None:
     config = load_config(args.config.resolve())
     set_seed(int(config["experiment"]["seed"]))
     splits, reverse_index, data_summary = prepare_data(config)
-    output_dir = Path(config["experiment"]["output_dir"])
+    output_dir = args.output_dir or Path(config["experiment"]["output_dir"])
     if not output_dir.is_absolute():
         output_dir = Path(__file__).resolve().parents[2] / output_dir
     write_split_manifest(
@@ -663,6 +815,27 @@ def main() -> None:
     metrics["end_to_end"] = _e2e_metric_pack(e2e_rows)
     metrics["strata"] = _stratified_metrics(rows, e2e_rows, stage1_predictions, splits["train"])
     metrics["position"] = _position_metrics(rows, e2e_rows, splits["train"])
+    per_class_rows = build_per_class_accuracy_rows(
+        rows, e2e_rows, stage1_predictions, splits["train"]
+    )
+    component_frequency_rows, frequency_bands = build_component_frequency_rows(
+        rows, splits["train"]
+    )
+    metrics["component_frequency"] = {"bands": frequency_bands}
+    write_csv(
+        output_dir / "per_class_accuracy.csv",
+        [
+            "character", "codepoint", "samples", "depth", "component_novelty",
+            "position_novelty", "stage1.skeleton_accuracy", "stage2.slot_accuracy",
+            "char.accuracy_oracle", "char.accuracy_e2e",
+        ],
+        per_class_rows,
+    )
+    write_csv(
+        output_dir / "component_frequencies.csv",
+        ["component", "train_sample_count", "unseen_test_class_count"],
+        component_frequency_rows,
+    )
 
     seen_rows: list[dict[str, Any]] = []
     seen_e2e_rows: list[dict[str, Any]] = []
@@ -796,6 +969,9 @@ def main() -> None:
             for category, packed in categories.items():
                 flattened[f"{split_name}/position/{aggregate}/{category}/slot_accuracy"] = packed["stage2.slot_accuracy"]
                 flattened[f"{split_name}/position/{aggregate}/{category}/slots"] = packed["slots"]
+        for band, packed in metrics["component_frequency"]["bands"].items():
+            flattened[f"{split_name}/{band}/stage2/slot_accuracy"] = packed["stage2.slot_accuracy"]
+            flattened[f"{split_name}/{band}/slots"] = packed["slots"]
         run.log(flattened)
         import wandb
 
@@ -816,6 +992,8 @@ def main() -> None:
         artifact = wandb.Artifact(f"{experiment_id}-oracle-evaluation", type="evaluation")
         artifact.add_file(str(yaml_path))
         artifact.add_file(str(output_dir / "evaluation.json"))
+        artifact.add_file(str(output_dir / "per_class_accuracy.csv"))
+        artifact.add_file(str(output_dir / "component_frequencies.csv"))
         run.log_artifact(artifact)
     finally:
         run.finish()

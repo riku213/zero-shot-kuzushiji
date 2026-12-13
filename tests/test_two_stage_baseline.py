@@ -20,6 +20,9 @@ from src.two_stage.data.pipeline import (
     split_records,
 )
 from src.two_stage.evaluate import (
+    build_component_frequency_rows,
+    build_per_class_accuracy_rows,
+    component_frequency_band,
     _metric_pack,
     _position_metrics,
     _stratified_metrics,
@@ -30,6 +33,7 @@ from src.two_stage.evaluate import (
     evaluation_payload,
     evaluation_strata,
     _e2e_metric_pack,
+    write_csv,
 )
 from src.two_stage.experiment import skeleton_vocabulary, stage2_vocabularies, write_split_manifest
 from src.two_stage.experiment import slot_loader
@@ -48,6 +52,112 @@ from structured_codebook import IDSNode, parse_ids_expression
 
 
 class TwoStageBaselineTests(unittest.TestCase):
+    def test_csv_writer_preserves_unicode_and_requested_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "per_class_accuracy.csv"
+            write_csv(path, ["character", "codepoint"], [{"character": "明", "codepoint": "U+660E"}])
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                rows = list(__import__("csv").DictReader(handle))
+
+        self.assertEqual(rows, [{"character": "明", "codepoint": "U+660E"}])
+
+    def test_per_class_rows_partition_existing_depth_and_novelty_strata(self) -> None:
+        training_records = [
+            {"components": ["木", "日"], "slot_positions": ["⿰:0", "⿰:1"]}
+        ]
+        rows = [
+            {"image_path": "known-1", "char": "明", "codepoint": "U+660E", "depth": 1,
+             "has_ids": True, "components": ["木", "日"], "slot_positions": ["⿰:0", "⿰:1"],
+             "skeleton": ["⿰", "□", "□"], "slot_count": 2, "correct_slots": 2,
+             "slot_exact": True, "character_correct": True, "dictionary_hit": True,
+             "predicted_components": ["木", "日"]},
+            {"image_path": "known-2", "char": "明", "codepoint": "U+660E", "depth": 1,
+             "has_ids": True, "components": ["木", "日"], "slot_positions": ["⿰:0", "⿰:1"],
+             "skeleton": ["⿰", "□", "□"], "slot_count": 2, "correct_slots": 1,
+             "slot_exact": False, "character_correct": False, "dictionary_hit": False,
+             "predicted_components": ["木", "月"]},
+            {"image_path": "known-position-novel", "char": "休", "codepoint": "U+4F11", "depth": 1,
+             "has_ids": True, "components": ["木", "日"], "slot_positions": ["⿱:0", "⿰:1"],
+             "skeleton": ["⿰", "□", "□"], "slot_count": 2, "correct_slots": 2,
+             "slot_exact": True, "character_correct": True, "dictionary_hit": True,
+             "predicted_components": ["木", "日"]},
+            {"image_path": "partial", "char": "花", "codepoint": "U+82B1", "depth": 1,
+             "has_ids": True, "components": ["木", "月"], "slot_positions": ["⿰:0", "⿰:1"],
+             "skeleton": ["⿰", "□", "□"], "slot_count": 2, "correct_slots": 1,
+             "slot_exact": False, "character_correct": False, "dictionary_hit": False,
+             "predicted_components": ["木", "火"]},
+            {"image_path": "unseen", "char": "森", "codepoint": "U+68EE", "depth": 2,
+             "has_ids": True, "components": ["火", "水"], "slot_positions": ["⿰:0", "⿰:1"],
+             "skeleton": ["⿰", "□", "□"], "slot_count": 2, "correct_slots": 0,
+             "slot_exact": False, "character_correct": False, "dictionary_hit": False,
+             "predicted_components": ["木", "日"]},
+        ]
+        e2e_rows = [
+            {"image_path": row["image_path"], "character_correct": row["character_correct"],
+             "dictionary_hit": row["dictionary_hit"]}
+            for row in rows
+        ]
+        stage1_predictions = {row["image_path"]: row["skeleton"] for row in rows}
+        class_rows = build_per_class_accuracy_rows(rows, e2e_rows, stage1_predictions, training_records)
+        strata = _stratified_metrics(rows, e2e_rows, stage1_predictions, training_records)
+        depth1_all_known = [
+            row for row in class_rows if row["depth"] == 1 and row["component_novelty"] == "all_known"
+        ]
+
+        self.assertEqual(len(class_rows), 4)
+        for stratum, packed in strata.items():
+            if not stratum.startswith(("depth1_", "depth2plus_")):
+                continue
+            depth = 1 if stratum.startswith("depth1_") else 2
+            novelty = stratum.split("_", 1)[1]
+            matching_classes = [
+                row for row in class_rows
+                if (row["depth"] == 1 if depth == 1 else row["depth"] >= 2)
+                and row["component_novelty"] == novelty
+            ]
+            self.assertEqual(len(matching_classes), packed["classes"], stratum)
+        self.assertEqual(len(depth1_all_known), strata["depth1_all_known"]["classes"])
+        self.assertEqual(
+            sum(row["position_novelty"] == "pos_known" for row in depth1_all_known)
+            + sum(row["position_novelty"] == "pos_novel" for row in depth1_all_known),
+            len(depth1_all_known),
+        )
+        class_row = next(row for row in class_rows if row["character"] == "明")
+        self.assertEqual(class_row["samples"], 2)
+        self.assertEqual(class_row["stage2.slot_accuracy"], 75.0)
+        self.assertEqual(class_row["char.accuracy_oracle"], 50.0)
+
+    def test_component_frequency_is_sample_based_and_frequency_band_boundaries(self) -> None:
+        expected_bands = {
+            0: "freq_unseen", 1: "freq_1_99", 99: "freq_1_99",
+            100: "freq_100_999", 999: "freq_100_999", 1000: "freq_1000plus",
+        }
+        for count, expected in expected_bands.items():
+            with self.subTest(count=count):
+                self.assertEqual(component_frequency_band(count), expected)
+
+        training_records = [
+            {"components": ["木", "木"]},
+            {"components": ["日"]},
+            *({"components": ["月", "月"]} for _ in range(100)),
+            *({"components": ["火"]} for _ in range(99)),
+            *({"components": ["水"]} for _ in range(1000)),
+        ]
+        test_rows = [{
+            "char": "森", "has_ids": True,
+            "components": ["金", "木", "日", "月", "火", "水"],
+            "predicted_components": ["土", "木", "日", "月", "火", "水"],
+        }]
+        component_rows, bands = build_component_frequency_rows(test_rows, training_records)
+        by_component = {row["component"]: row for row in component_rows}
+
+        self.assertEqual(by_component["木"]["train_sample_count"], 1)
+        self.assertEqual(by_component["木"]["unseen_test_class_count"], 1)
+        self.assertEqual(bands["freq_unseen"]["slots"], 1)
+        self.assertEqual(bands["freq_1_99"]["slots"], 3)
+        self.assertEqual(bands["freq_100_999"]["slots"], 1)
+        self.assertEqual(bands["freq_1000plus"]["slots"], 1)
+
     def test_position_novelty_partitions_all_known_characters(self) -> None:
         training_records = [
             {"components": ["木", "日"], "slot_positions": ["⿰:0", "⿰:1"]}
@@ -567,6 +677,12 @@ class TwoStageBaselineTests(unittest.TestCase):
                 },
                 "characters": {},
             }
+            metrics["component_frequency"] = {
+                "bands": {
+                    band: {"slots": 1, "stage2.slot_accuracy": 50.0}
+                    for band in ("freq_unseen", "freq_1_99", "freq_100_999", "freq_1000plus")
+                }
+            }
             data_summary = {"split_classes": {"train": 2, "test": 1}, "split_samples": {"train": 8, "test": 2}}
             payload = build_labnote_payload(config, metrics, "baseline-test", Path("best.pt"), data_summary)
             self.assertEqual(payload["experiment"]["code"], "baseline-test")
@@ -583,6 +699,8 @@ class TwoStageBaselineTests(unittest.TestCase):
             self.assertIn("unseen_character.position_novel.stage2.slot_accuracy", metric_keys)
             self.assertIn("seen_character.kanji.char.accuracy_e2e", metric_keys)
             self.assertIn("gzsl.kanji.char.accuracy_oracle", metric_keys)
+            self.assertIn("unseen_character.freq_1_99.stage2.slot_accuracy", metric_keys)
+            self.assertIn("unseen_character.freq_1000plus.slots", metric_keys)
 
 
 class _FixedSlotModel:

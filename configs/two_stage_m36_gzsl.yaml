@@ -1,8 +1,8 @@
 experiment:
-  id: two-stage-m36-gzsl-261203
+  id: two-stage-m36-gzsl-261206
   title: Two-stage Kuzushiji milestone 3.6 GZSL and position novelty baseline
   seed: 42
-  output_dir: outputs/261203_two_stage_m36_gzsl/unseen_character
+  output_dir: outputs/261206_two_stage_m36_gzsl/unseen_character
   split: unseen_character_gzsl
   seen_test_ratio: 0.1
   max_classes: null
@@ -64,6 +64,6 @@ tracking:
   wandb_project: zero-shot-kuzushiji
   wandb_entity: null
   wandb_mode: online
-  wandb_dir: outputs/261203_two_stage_m36_gzsl/wandb
-  result_id: two-stage-m36-gzsl-261203
-  result_yaml: outputs/261203_two_stage_m36_gzsl/unseen_character/result_two-stage-m36-gzsl-261203.yaml
+  wandb_dir: outputs/261206_two_stage_m36_gzsl/wandb
+  result_id: two-stage-m36-gzsl-261206
+  result_yaml: outputs/261206_two_stage_m36_gzsl/unseen_character/result_two-stage-m36-gzsl-261206.yaml
