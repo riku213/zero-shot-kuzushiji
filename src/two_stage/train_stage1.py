@@ -120,6 +120,12 @@ def main() -> None:
         pretrained=bool(stage_config.get("pretrained", True)),
         encoder_feature_layer=str(stage_config.get("encoder_feature_layer", "layer4")),
         dropout=float(stage_config["dropout"]),
+        image_size=int(data_config["image_size"]),
+        encoder_patch_size=int(stage_config.get("encoder_patch_size", 16)),
+        encoder_hidden_dim=int(stage_config.get("encoder_hidden_dim", 768)),
+        encoder_layers=int(stage_config.get("encoder_layers", 12)),
+        encoder_attention_heads=int(stage_config.get("encoder_attention_heads", 12)),
+        encoder_feedforward_dim=int(stage_config.get("encoder_feedforward_dim", 3072)),
     ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),

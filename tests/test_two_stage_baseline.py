@@ -20,7 +20,10 @@ from src.two_stage.data.pipeline import (
     split_records,
 )
 from src.two_stage.evaluate import (
+    CLASS_COMPONENT_FIELDS,
+    PER_CLASS_ACCURACY_FIELDS,
     build_component_frequency_rows,
+    build_class_components_rows,
     build_per_class_accuracy_rows,
     component_frequency_band,
     _metric_pack,
@@ -44,7 +47,6 @@ from src.two_stage.models.stage1_classifier import Stage1SkeletonClassifier
 from src.two_stage.models.image_encoder import ResNet18FeatureEncoder
 from src.two_stage.models.stage2_filler import (
     Stage2SlotFiller,
-    VisionTransformerEncoder,
     slot_only_cross_entropy,
 )
 from src.two_stage.pipeline.reconstruct import ReverseIDSIndex, tree_to_slot_positions
@@ -126,6 +128,138 @@ class TwoStageBaselineTests(unittest.TestCase):
         self.assertEqual(class_row["samples"], 2)
         self.assertEqual(class_row["stage2.slot_accuracy"], 75.0)
         self.assertEqual(class_row["char.accuracy_oracle"], 50.0)
+        self.assertEqual(class_row["character"], "明")
+        self.assertEqual(class_row["codepoint"], "U+660E")
+
+    def test_per_class_component_summary_and_long_rows(self) -> None:
+        training_records = [
+            {
+                "components": ["木", "木", "日"],
+                "slot_positions": ["⿱:0", "⿰:0", "⿰:1"],
+            }
+        ]
+        oracle_rows = [
+            {
+                "image_path": "mori-1",
+                "char": "森",
+                "codepoint": "U+68EE",
+                "depth": 2,
+                "has_ids": True,
+                "components": ["木", "木", "日", "火"],
+                "slot_positions": ["⿱:0", "⿰:0", "⿱:1", "⿰:1"],
+                "skeleton": ["⿱", "□", "⿰", "□", "□"],
+                "slot_count": 4,
+                "correct_slots": 3,
+                "slot_exact": False,
+                "character_correct": False,
+                "dictionary_hit": False,
+                "predicted_components": ["木", "木", "日", "土"],
+            },
+            {
+                "image_path": "mori-2",
+                "char": "森",
+                "codepoint": "U+68EE",
+                "depth": 2,
+                "has_ids": True,
+                "components": ["木", "木", "日", "火"],
+                "slot_positions": ["⿱:0", "⿰:0", "⿱:1", "⿰:1"],
+                "skeleton": ["⿱", "□", "⿰", "□", "□"],
+                "slot_count": 4,
+                "correct_slots": 2,
+                "slot_exact": False,
+                "character_correct": False,
+                "dictionary_hit": False,
+                "predicted_components": ["木", "水", "月", "火"],
+            },
+            {
+                "image_path": "kana",
+                "char": "あ",
+                "has_ids": False,
+                "components": ["あ"],
+                "slot_positions": ["ROOT:0"],
+                "predicted_components": ["あ"],
+            },
+            {
+                "image_path": "mizu",
+                "char": "水",
+                "codepoint": "U+6C34",
+                "has_ids": True,
+                "depth": 0,
+                "components": ["水"],
+                "slot_positions": ["ROOT:0"],
+                "skeleton": ["□"],
+                "slot_count": 1,
+                "correct_slots": 1,
+                "slot_exact": True,
+                "character_correct": True,
+                "predicted_components": ["水"],
+            },
+        ]
+        e2e_rows = [
+            {"image_path": row["image_path"], "character_correct": row.get("character_correct", False)}
+            for row in oracle_rows
+        ]
+        class_rows = build_per_class_accuracy_rows(
+            oracle_rows, e2e_rows, {}, training_records
+        )
+        detail_rows = build_class_components_rows(oracle_rows, training_records)
+        summary = class_rows[0]
+
+        self.assertEqual(summary["num_components"], 4)
+        self.assertEqual(summary["min_component_freq"], 0)
+        self.assertEqual(summary["mean_component_freq"], 0.75)
+        self.assertEqual(summary["unseen_component_count"], 1)
+        self.assertEqual(summary["position_novel_slot_count"], 1)
+        self.assertEqual(
+            summary["components_detail"],
+            "木:1:known;木:1:known;日:1:novel;火:0:unknown",
+        )
+        self.assertEqual(len(detail_rows), 5)
+        self.assertEqual([row["character"] for row in detail_rows], ["森", "森", "森", "森", "水"])
+        self.assertEqual([row["slot_index"] for row in detail_rows], [0, 1, 2, 3, 0])
+        self.assertEqual(
+            [row["component"] for row in detail_rows], ["木", "木", "日", "火", "水"]
+        )
+        self.assertEqual(
+            [row["slot_accuracy"] for row in detail_rows],
+            [100.0, 50.0, 50.0, 50.0, 100.0],
+        )
+        self.assertEqual(
+            [row["position_label"] for row in detail_rows],
+            [
+                "position_known", "position_known", "position_novel",
+                "component_unknown", "component_unknown",
+            ],
+        )
+        self.assertEqual(
+            [row["frequency_band"] for row in detail_rows],
+            [
+                "freq_1_99", "freq_1_99", "freq_1_99",
+                "freq_unseen", "freq_unseen",
+            ],
+        )
+        self.assertEqual(summary["stage2.slot_accuracy"], 62.5)
+        self.assertEqual(
+            PER_CLASS_ACCURACY_FIELDS[-6:],
+            [
+                "num_components",
+                "min_component_freq",
+                "mean_component_freq",
+                "unseen_component_count",
+                "position_novel_slot_count",
+                "components_detail",
+            ],
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "class_components.csv"
+            write_csv(path, CLASS_COMPONENT_FIELDS, detail_rows)
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                reader = __import__("csv").DictReader(handle)
+                written_rows = list(reader)
+                self.assertEqual(reader.fieldnames, CLASS_COMPONENT_FIELDS)
+        self.assertEqual(len(written_rows), 5)
+        self.assertEqual(written_rows[2]["position_key"], "⿱:1")
+        self.assertEqual(written_rows[2]["slot_accuracy"], "50.0")
 
     def test_component_frequency_is_sample_based_and_frequency_band_boundaries(self) -> None:
         expected_bands = {
@@ -421,16 +555,42 @@ class TwoStageBaselineTests(unittest.TestCase):
                 self.heads = torch.nn.Identity()
 
         with patch("torchvision.models.vit_b_16", return_value=FakeBackbone()):
-            encoder = VisionTransformerEncoder(
+            model = Stage1SkeletonClassifier(
+                num_skeletons=3,
+                encoder="vit",
                 image_size=128,
-                patch_size=16,
-                d_model=16,
+                encoder_patch_size=16,
+                encoder_hidden_dim=768,
+                encoder_layers=12,
                 pretrained=True,
             )
 
-        features = encoder(torch.randn(2, 3, 128, 128))
+        images = torch.randn(2, 3, 128, 128)
+        features = model.encoder(images)
+        logits = model(images)
 
-        self.assertEqual(features.shape, (2, 64, 16))
+        self.assertEqual(features.shape, (2, 64, 768))
+        self.assertEqual(logits.shape, (2, 3))
+        self.assertEqual(model.classifier[2].in_features, 768)
+
+    def test_stage1_vit_hidden_dimension_and_layer_count_are_configurable(self) -> None:
+        model = Stage1SkeletonClassifier(
+            num_skeletons=4,
+            encoder="vit",
+            pretrained=False,
+            image_size=32,
+            encoder_patch_size=16,
+            encoder_hidden_dim=32,
+            encoder_layers=2,
+            encoder_attention_heads=4,
+            encoder_feedforward_dim=64,
+            dropout=0,
+        )
+        logits = model(torch.randn(2, 3, 32, 32))
+
+        self.assertEqual(logits.shape, (2, 4))
+        self.assertEqual(len(model.encoder.encoder.layers), 2)
+        self.assertEqual(model.classifier[2].in_features, 32)
 
     def test_stage2_input_operator_vocabulary_is_fixed_across_splits(self) -> None:
         first_input, first_components = stage2_vocabularies(

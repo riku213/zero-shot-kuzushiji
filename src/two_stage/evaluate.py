@@ -39,6 +39,17 @@ STAGE2_METRIC_KEYS = (
     "char.accuracy_oracle",
     "dict.hit_rate",
 )
+PER_CLASS_ACCURACY_FIELDS = [
+    "character", "codepoint", "samples", "depth", "component_novelty",
+    "position_novelty", "stage1.skeleton_accuracy", "stage2.slot_accuracy",
+    "char.accuracy_oracle", "char.accuracy_e2e", "num_components",
+    "min_component_freq", "mean_component_freq", "unseen_component_count",
+    "position_novel_slot_count", "components_detail",
+]
+CLASS_COMPONENT_FIELDS = [
+    "character", "codepoint", "slot_index", "position_key", "component",
+    "train_sample_count", "frequency_band", "position_label", "slot_accuracy",
+]
 
 
 def evaluation_strata(record: dict[str, Any], training_components: set[str]) -> set[str]:
@@ -231,6 +242,12 @@ def evaluate_stage1_checkpoint(
         pretrained=bool(model_config.get("pretrained", True)),
         encoder_feature_layer=str(model_config.get("encoder_feature_layer", "layer4")),
         dropout=float(model_config["dropout"]),
+        image_size=image_size,
+        encoder_patch_size=int(model_config.get("encoder_patch_size", 16)),
+        encoder_hidden_dim=int(model_config.get("encoder_hidden_dim", 768)),
+        encoder_layers=int(model_config.get("encoder_layers", 12)),
+        encoder_attention_heads=int(model_config.get("encoder_attention_heads", 12)),
+        encoder_feedforward_dim=int(model_config.get("encoder_feedforward_dim", 3072)),
     ).to(device)
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
@@ -440,6 +457,14 @@ def _component_novelty_category(
     raise ValueError(f"Could not derive component novelty for {row['char']!r}.")
 
 
+def _training_component_frequencies(training_records: list[dict[str, Any]]) -> dict[str, int]:
+    frequencies: dict[str, int] = {}
+    for record in training_records:
+        for component in set(record["components"]):
+            frequencies[component] = frequencies.get(component, 0) + 1
+    return frequencies
+
+
 def build_per_class_accuracy_rows(
     oracle_rows: list[dict[str, Any]],
     e2e_rows: list[dict[str, Any]],
@@ -447,6 +472,7 @@ def build_per_class_accuracy_rows(
     training_records: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     training_components = {part for record in training_records for part in record["components"]}
+    train_frequency = _training_component_frequencies(training_records)
     training_positions = {
         (component, position)
         for record in training_records
@@ -467,6 +493,9 @@ def build_per_class_accuracy_rows(
             first["components"], first.get("slot_positions", ["ROOT:0"] * len(first["components"])),
             training_components, training_positions,
         )
+        component_frequencies = [
+            train_frequency.get(component, 0) for component in first["components"]
+        ]
         slot_count = sum(row["slot_count"] for row in rows)
         correct_slots = sum(row["correct_slots"] for row in rows)
         stage1_correct = sum(
@@ -490,9 +519,80 @@ def build_per_class_accuracy_rows(
                 "stage2.slot_accuracy": 100.0 * correct_slots / max(1, slot_count),
                 "char.accuracy_oracle": 100.0 * sum(row["character_correct"] for row in rows) / max(1, len(rows)),
                 "char.accuracy_e2e": 100.0 * e2e_correct / max(1, len(rows)),
+                "num_components": len(first["components"]),
+                "min_component_freq": min(component_frequencies, default=0),
+                "mean_component_freq": (
+                    sum(component_frequencies) / len(component_frequencies)
+                    if component_frequencies else 0.0
+                ),
+                "unseen_component_count": sum(count == 0 for count in component_frequencies),
+                "position_novel_slot_count": sum(
+                    label == "position_novel" for label in position_labels
+                ),
+                "components_detail": ";".join(
+                    f"{component}:{frequency}:{label.removeprefix('position_')}"
+                    if label != "component_unknown"
+                    else f"{component}:{frequency}:unknown"
+                    for component, frequency, label in zip(
+                        first["components"], component_frequencies, position_labels
+                    )
+                ),
             }
         )
     return class_rows
+
+
+def build_class_components_rows(
+    oracle_rows: list[dict[str, Any]], training_records: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    train_frequency = _training_component_frequencies(training_records)
+    training_components = set(train_frequency)
+    training_positions = {
+        (component, position)
+        for record in training_records
+        for component, position in zip(
+            record["components"], record.get("slot_positions", ["ROOT:0"] * len(record["components"]))
+        )
+    }
+    by_character: dict[str, list[dict[str, Any]]] = {}
+    for row in oracle_rows:
+        if row.get("has_ids", False):
+            by_character.setdefault(row["char"], []).append(row)
+
+    component_rows: list[dict[str, Any]] = []
+    for character, rows in sorted(by_character.items(), key=lambda item: ord(item[0])):
+        first = rows[0]
+        components = first["components"]
+        slot_positions = first.get("slot_positions", ["ROOT:0"] * len(components))
+        position_labels = classify_slot_positions(
+            components, slot_positions, training_components, training_positions
+        )
+        for row in rows:
+            if len(row["predicted_components"]) != len(components):
+                raise ValueError(
+                    f"Oracle predictions for {character!r} do not match its component slots."
+                )
+        for slot_index, (component, position_key, position_label) in enumerate(
+            zip(components, slot_positions, position_labels)
+        ):
+            correct = sum(
+                row["predicted_components"][slot_index] == component for row in rows
+            )
+            train_sample_count = train_frequency.get(component, 0)
+            component_rows.append(
+                {
+                    "character": character,
+                    "codepoint": first.get("codepoint", f"U+{ord(character):04X}"),
+                    "slot_index": slot_index,
+                    "position_key": position_key,
+                    "component": component,
+                    "train_sample_count": train_sample_count,
+                    "frequency_band": component_frequency_band(train_sample_count),
+                    "position_label": position_label,
+                    "slot_accuracy": 100.0 * correct / max(1, len(rows)),
+                }
+            )
+    return component_rows
 
 
 def component_frequency_band(sample_count: int) -> str:
@@ -510,10 +610,7 @@ def component_frequency_band(sample_count: int) -> str:
 def build_component_frequency_rows(
     oracle_rows: list[dict[str, Any]], training_records: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, int | float]]]:
-    train_frequency: dict[str, int] = {}
-    for record in training_records:
-        for component in set(record["components"]):
-            train_frequency[component] = train_frequency.get(component, 0) + 1
+    train_frequency = _training_component_frequencies(training_records)
 
     test_classes_by_component: dict[str, set[str]] = {}
     for record in oracle_rows:
@@ -703,7 +800,26 @@ def build_labnote_payload(
             "split": experiment_config["split"],
             "stage1_encoder": config["stage1"].get("encoder", "resnet18"),
             "stage1_pretrained": config["stage1"].get("pretrained", True),
-            "stage1_encoder_feature_layer": config["stage1"].get("encoder_feature_layer", "layer4"),
+            "stage1_encoder_feature_layer": (
+                config["stage1"].get("encoder_feature_layer", "layer4")
+                if config["stage1"].get("encoder", "resnet18") == "resnet18"
+                else None
+            ),
+            "stage1_encoder_patch_size": (
+                config["stage1"].get("encoder_patch_size", 16)
+                if config["stage1"].get("encoder") == "vit"
+                else None
+            ),
+            "stage1_encoder_hidden_dim": (
+                config["stage1"].get("encoder_hidden_dim", 768)
+                if config["stage1"].get("encoder") == "vit"
+                else None
+            ),
+            "stage1_encoder_layers": (
+                config["stage1"].get("encoder_layers", 12)
+                if config["stage1"].get("encoder") == "vit"
+                else None
+            ),
             "stage1_checkpoint": str(stage1_checkpoint_path) if stage1_checkpoint_path else None,
             "stage2_checkpoint": str(checkpoint_path),
             "stage2_input_mode": stage_config["input_mode"],
@@ -818,18 +934,20 @@ def main() -> None:
     per_class_rows = build_per_class_accuracy_rows(
         rows, e2e_rows, stage1_predictions, splits["train"]
     )
+    class_components_rows = build_class_components_rows(rows, splits["train"])
     component_frequency_rows, frequency_bands = build_component_frequency_rows(
         rows, splits["train"]
     )
     metrics["component_frequency"] = {"bands": frequency_bands}
     write_csv(
         output_dir / "per_class_accuracy.csv",
-        [
-            "character", "codepoint", "samples", "depth", "component_novelty",
-            "position_novelty", "stage1.skeleton_accuracy", "stage2.slot_accuracy",
-            "char.accuracy_oracle", "char.accuracy_e2e",
-        ],
+        PER_CLASS_ACCURACY_FIELDS,
         per_class_rows,
+    )
+    write_csv(
+        output_dir / "class_components.csv",
+        CLASS_COMPONENT_FIELDS,
+        class_components_rows,
     )
     write_csv(
         output_dir / "component_frequencies.csv",
@@ -993,6 +1111,7 @@ def main() -> None:
         artifact.add_file(str(yaml_path))
         artifact.add_file(str(output_dir / "evaluation.json"))
         artifact.add_file(str(output_dir / "per_class_accuracy.csv"))
+        artifact.add_file(str(output_dir / "class_components.csv"))
         artifact.add_file(str(output_dir / "component_frequencies.csv"))
         run.log_artifact(artifact)
     finally:

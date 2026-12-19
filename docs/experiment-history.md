@@ -54,6 +54,12 @@ The exact run arguments and metrics are recorded in `command.md` and the respect
 | 2026-11-19 固定592-bit ViT | [261119-fixed-bit-vit-results.md](261119-fixed-bit-vit-results.md) | CASIA事前学習後にくずし字を微調整。test seen 77.69%、unseen 16.56% (GZSL)。 |
 | 2026-11-25 Stage 1分類 + Stage 2 oracle基準実験 | [261125-two-stage-m3-baseline.md](experiment-results/261125-two-stage-m3-baseline.md) | 256クラス、2,427画像、各5 epoch。Stage 1 test skeleton 74.26%、Stage 2 oracle slot 17.73%、文字精度4.73%。 |
 
+## Prepared Experiments
+
+| 実験 | 設定・実行手順 | 状態・入力 |
+|---|---|---|
+| 2026-12-19 Stage 1 ViT分類 (m4a) | [two_stage_m4a_vit_classifier.yaml](../configs/two_stage_m4a_vit_classifier.yaml)、`outputs/261219_two_stage_m4a_vit_cls/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 2は `outputs/261206_two_stage_m36_gzsl/unseen_character/stage2/best.pt` を再利用。 |
+
 ## Proposed Fixed 592-Bit Tree Format
 
 The proposed layout is one 4-bit root structure slot, three 4-bit child-structure slots, and nine fixed 64-bit terminal slots: `4 + 3 * (4 + 3 * 64) = 592`. Operator nodes may occur only at tree depths 0 and 1; depth 2 is terminal codes only. `SINGLE` marks an unsplit glyph and routes its 64-bit code to the first leaf slot; unused child and leaf slots are zero.
