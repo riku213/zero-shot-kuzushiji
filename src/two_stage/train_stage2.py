@@ -116,6 +116,8 @@ def main() -> None:
         feedforward_dim=int(stage_config["feedforward_dim"]),
         dropout=float(stage_config["dropout"]),
         pretrained=bool(stage_config["pretrained"]),
+        encoder=str(stage_config.get("encoder", "vit")),
+        encoder_feature_layer=str(stage_config.get("encoder_feature_layer", "layer3")),
     ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),

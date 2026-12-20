@@ -36,6 +36,7 @@ from src.two_stage.evaluate import (
     evaluation_payload,
     evaluation_strata,
     _e2e_metric_pack,
+    load_stage2_checkpoint,
     write_csv,
 )
 from src.two_stage.experiment import skeleton_vocabulary, stage2_vocabularies, write_split_manifest
@@ -323,6 +324,11 @@ class TwoStageBaselineTests(unittest.TestCase):
 
         self.assertEqual(metrics["characters"]["depth1_pos_known"]["samples"], 1)
         self.assertEqual(metrics["characters"]["depth1_pos_novel"]["samples"], 1)
+        self.assertEqual(metrics["slots"]["depth1plus"]["position_novel"]["slots"], 1)
+        self.assertEqual(
+            metrics["slots"]["depth1plus"]["position_novel"]["stage2.slot_accuracy"],
+            100.0,
+        )
         self.assertEqual(
             metrics["characters"]["depth1_pos_known"]["samples"]
             + metrics["characters"]["depth1_pos_novel"]["samples"],
@@ -527,6 +533,100 @@ class TwoStageBaselineTests(unittest.TestCase):
         loss = slot_only_cross_entropy(logits, torch.tensor([1, 2]), torch.tensor([2, 3]))
         expected = torch.nn.functional.cross_entropy(logits[torch.arange(2), torch.tensor([1, 2])], torch.tensor([2, 3]))
         self.assertTrue(torch.allclose(loss, expected))
+
+    def test_stage2_resnet_layer3_produces_projected_spatial_memory(self) -> None:
+        model = Stage2SlotFiller(
+            input_vocabulary_size=5,
+            component_vocabulary_size=7,
+            max_skeleton_length=3,
+            pad_id=0,
+            image_size=128,
+            d_model=32,
+            encoder_layers=1,
+            decoder_layers=1,
+            attention_heads=4,
+            feedforward_dim=64,
+            dropout=0,
+            pretrained=False,
+            encoder="resnet18",
+            encoder_feature_layer="layer3",
+        ).eval()
+        images = torch.randn(1, 3, 128, 128)
+
+        with torch.no_grad():
+            feature_map = model.image_encoder(images)
+            memory = model._encode_memory(images)
+            logits = model(images, torch.tensor([[3, 1, 1]]))
+
+        self.assertEqual(tuple(feature_map.shape), (1, 256, 8, 8))
+        self.assertEqual(tuple(memory.shape), (1, 64, 32))
+        self.assertEqual(model.memory_projection.in_features, 256)
+        self.assertEqual(model.memory_projection.out_features, 32)
+        self.assertEqual(tuple(logits.shape), (1, 3, 7))
+
+        model_config = {
+            "image_size": 128,
+            "patch_size": 16,
+            "d_model": 32,
+            "encoder_layers": 1,
+            "decoder_layers": 1,
+            "attention_heads": 4,
+            "feedforward_dim": 64,
+            "dropout": 0.0,
+            "pretrained": False,
+            "encoder": "resnet18",
+            "encoder_feature_layer": "layer3",
+            "max_skeleton_length": 3,
+            "pad_id": 0,
+        }
+        vocabularies = {
+            "input_vocab": {"<PAD>": 0, "□": 1, "<FILLED>": 2, "⿰": 3, "⿱": 4},
+            "component_vocab": {
+                "日": 0, "月": 1, "木": 2, "水": 3, "火": 4, "金": 5, "土": 6,
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkpoint_path = Path(temp_dir) / "stage2.pt"
+            torch.save(
+                {
+                    "model_config": model_config,
+                    "vocabularies": vocabularies,
+                    "state_dict": model.state_dict(),
+                    "experiment_config": {"data": {"image_size": 128}},
+                },
+                checkpoint_path,
+            )
+            loaded, loaded_vocabularies = load_stage2_checkpoint(
+                checkpoint_path, torch.device("cpu")
+            )
+
+        self.assertEqual(loaded.encoder_type, "resnet18")
+        self.assertEqual(loaded.image_encoder.feature_layer, "layer3")
+        self.assertEqual(loaded_vocabularies, vocabularies)
+
+    def test_stage2_vit_encoder_keeps_patch_memory_and_identity_projection(self) -> None:
+        model = Stage2SlotFiller(
+            input_vocabulary_size=5,
+            component_vocabulary_size=7,
+            max_skeleton_length=3,
+            pad_id=0,
+            image_size=32,
+            patch_size=16,
+            d_model=16,
+            encoder_layers=1,
+            decoder_layers=1,
+            attention_heads=4,
+            feedforward_dim=32,
+            dropout=0,
+            pretrained=False,
+            encoder="vit",
+        ).eval()
+
+        with torch.no_grad():
+            memory = model._encode_memory(torch.randn(1, 3, 32, 32))
+
+        self.assertEqual(tuple(memory.shape), (1, 4, 16))
+        self.assertIsInstance(model.memory_projection, torch.nn.Identity)
 
     def test_resnet18_feature_layers_return_spatial_feature_maps(self) -> None:
         images = torch.randn(1, 3, 128, 128)
@@ -802,6 +902,8 @@ class TwoStageBaselineTests(unittest.TestCase):
             self.assertEqual(metrics["overall"]["stage2.slot_exact_match"], 100.0)
             self.assertEqual(metrics["overall"]["char.accuracy_oracle"], 100.0)
             self.assertEqual(metrics["overall"]["dict.hit_rate"], 100.0)
+            self.assertEqual(metrics["by_depth"]["depth1plus"]["samples"], 1)
+            self.assertEqual(metrics["by_depth"]["depth1plus"]["stage2.slot_accuracy"], 100.0)
             self.assertEqual(len(rows), 1)
 
             config = {
@@ -823,19 +925,16 @@ class TwoStageBaselineTests(unittest.TestCase):
                 },
             }
             metrics["strata"] = {"kanji": {"classes": 1, "samples": 1, **metrics["overall"]}}
+            metrics["position"] = _position_metrics(
+                rows,
+                [],
+                [{"components": ["日", "月"], "slot_positions": ["⿰:0", "⿰:1"]}],
+            )
             metrics["seen_character"] = {
                 "kanji": {"classes": 1, "samples": 1, "char.accuracy_e2e": 100.0}
             }
             metrics["gzsl"] = {
                 "kanji": {"classes": 2, "samples": 2, "char.accuracy_oracle": 50.0}
-            }
-            metrics["position"] = {
-                "slots": {
-                    "kanji": {
-                        "position_novel": {"slots": 1, "stage2.slot_accuracy": 0.0}
-                    }
-                },
-                "characters": {},
             }
             metrics["component_frequency"] = {
                 "bands": {
@@ -856,6 +955,11 @@ class TwoStageBaselineTests(unittest.TestCase):
                 )
             )
             metric_keys = {item["key"] for item in payload["metrics"]}
+            self.assertIn("unseen_character.depth1plus.stage2.slot_accuracy", metric_keys)
+            self.assertIn(
+                "unseen_character.depth1plus.position_novel.stage2.slot_accuracy",
+                metric_keys,
+            )
             self.assertIn("unseen_character.position_novel.stage2.slot_accuracy", metric_keys)
             self.assertIn("seen_character.kanji.char.accuracy_e2e", metric_keys)
             self.assertIn("gzsl.kanji.char.accuracy_oracle", metric_keys)

@@ -201,6 +201,9 @@ def evaluate_oracle(
         bucket: _metric_pack([row for row in rows if predicate(row["depth"])])
         for bucket, predicate in DEPTH_BUCKETS.items()
     }
+    by_depth["depth1plus"] = _metric_pack(
+        [row for row in rows if row.get("has_ids", False) and int(row["depth"]) >= 1]
+    )
     return {"overall": overall, "by_depth": by_depth}, rows
 
 
@@ -224,6 +227,8 @@ def load_stage2_checkpoint(path: Path, device: torch.device):
         feedforward_dim=int(model_config["feedforward_dim"]),
         dropout=float(model_config["dropout"]),
         pretrained=bool(model_config["pretrained"]),
+        encoder=str(model_config.get("encoder", "vit")),
+        encoder_feature_layer=str(model_config.get("encoder_feature_layer", "layer3")),
     )
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval(), vocabularies
@@ -390,7 +395,7 @@ def _position_metrics(
         )
     }
     e2e_by_path = {row["image_path"]: row for row in e2e_rows}
-    aggregate_groups = ("kanji", "depth0", "depth1", "depth2plus")
+    aggregate_groups = ("kanji", "depth0", "depth1", "depth2plus", "depth1plus")
     position_labels = ("position_known", "position_novel", "component_unknown")
     position_groups: dict[str, dict[str, list[bool]]] = {
         group: {label: [] for label in position_labels} for group in aggregate_groups
@@ -411,6 +416,8 @@ def _position_metrics(
         depth_group = "depth0" if depth == 0 else "depth1" if depth == 1 else "depth2plus"
         if row.get("has_ids", False):
             groups.extend(("kanji", depth_group))
+            if depth >= 1:
+                groups.append("depth1plus")
         for label, is_correct in zip(labels, correct):
             for group in groups:
                 position_groups[group][label].append(is_correct)
@@ -825,6 +832,11 @@ def build_labnote_payload(
             "stage2_input_mode": stage_config["input_mode"],
             "stage2_encoder": stage_config["encoder"],
             "stage2_pretrained": stage_config["pretrained"],
+            "stage2_encoder_feature_layer": (
+                stage_config.get("encoder_feature_layer", "layer3")
+                if stage_config["encoder"] == "resnet18"
+                else None
+            ),
             "glyph_code_mode": stage_config["glyph_code_mode"],
             "guidance_loss_weight": stage_config["guidance_loss_weight"],
             "triplet_loss_weight": stage_config["triplet_loss_weight"],

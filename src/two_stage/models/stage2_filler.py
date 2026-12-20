@@ -4,6 +4,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from src.two_stage.models.image_encoder import ResNet18FeatureEncoder
+
 
 class VisionTransformerEncoder(nn.Module):
     def __init__(
@@ -83,7 +85,7 @@ class VisionTransformerEncoder(nn.Module):
 
 
 class Stage2SlotFiller(nn.Module):
-    """ViT image encoder and bidirectional in-place skeleton decoder."""
+    """Image encoder and bidirectional in-place skeleton decoder."""
 
     def __init__(
         self,
@@ -100,21 +102,31 @@ class Stage2SlotFiller(nn.Module):
         feedforward_dim: int = 1024,
         dropout: float = 0.1,
         pretrained: bool = False,
+        encoder: str = "vit",
+        encoder_feature_layer: str = "layer3",
     ) -> None:
         super().__init__()
         if component_vocabulary_size < 1:
             raise ValueError("Stage 2 requires a non-empty leaf-set output vocabulary.")
         self.pad_id = pad_id
-        self.image_encoder = VisionTransformerEncoder(
-            image_size,
-            patch_size,
-            d_model,
-            encoder_layers,
-            attention_heads,
-            feedforward_dim,
-            dropout,
-            pretrained,
-        )
+        self.encoder_type = encoder
+        if encoder == "vit":
+            self.image_encoder = VisionTransformerEncoder(
+                image_size,
+                patch_size,
+                d_model,
+                encoder_layers,
+                attention_heads,
+                feedforward_dim,
+                dropout,
+                pretrained,
+            )
+            self.memory_projection = nn.Identity()
+        elif encoder == "resnet18":
+            self.image_encoder = ResNet18FeatureEncoder(pretrained, encoder_feature_layer)
+            self.memory_projection = nn.Linear(self.image_encoder.output_channels, d_model)
+        else:
+            raise ValueError("Stage 2 encoder must be 'vit' or 'resnet18'.")
         self.skeleton_embedding = nn.Embedding(input_vocabulary_size, d_model, padding_idx=pad_id)
         self.skeleton_position_embedding = nn.Parameter(torch.empty(1, max_skeleton_length, d_model))
         nn.init.trunc_normal_(self.skeleton_position_embedding, std=0.02)
@@ -130,6 +142,12 @@ class Stage2SlotFiller(nn.Module):
         self.decoder = nn.TransformerDecoder(decoder_layer, num_layers=decoder_layers, norm=nn.LayerNorm(d_model))
         self.output_projection = nn.Linear(d_model, component_vocabulary_size)
 
+    def _encode_memory(self, images: torch.Tensor) -> torch.Tensor:
+        features = self.image_encoder(images)
+        if self.encoder_type == "resnet18":
+            features = features.flatten(2).transpose(1, 2)
+        return self.memory_projection(features)
+
     def forward(
         self,
         images: torch.Tensor,
@@ -138,7 +156,7 @@ class Stage2SlotFiller(nn.Module):
     ) -> torch.Tensor:
         if skeleton_input_ids.shape[1] > self.skeleton_position_embedding.shape[1]:
             raise ValueError("Skeleton sequence exceeds the configured maximum length.")
-        memory = self.image_encoder(images)
+        memory = self._encode_memory(images)
         target = self.skeleton_embedding(skeleton_input_ids)
         target = target + self.skeleton_position_embedding[:, : skeleton_input_ids.shape[1]]
         if target_padding_mask is None:
