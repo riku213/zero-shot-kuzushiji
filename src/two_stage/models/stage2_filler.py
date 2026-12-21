@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from src.two_stage.models.image_encoder import ResNet18FeatureEncoder
+from src.two_stage.region_bias import crop_resize_regions
 
 
 class VisionTransformerEncoder(nn.Module):
@@ -104,12 +107,23 @@ class Stage2SlotFiller(nn.Module):
         pretrained: bool = False,
         encoder: str = "vit",
         encoder_feature_layer: str = "layer3",
+        input_bias: str = "none",
+        input_bias_margin: float = 0.1,
     ) -> None:
         super().__init__()
         if component_vocabulary_size < 1:
             raise ValueError("Stage 2 requires a non-empty leaf-set output vocabulary.")
+        if input_bias not in {"none", "region"}:
+            raise ValueError("Stage 2 input_bias must be 'none' or 'region'.")
+        if input_bias == "region" and encoder != "resnet18":
+            raise ValueError("Stage 2 input_bias='region' currently requires encoder='resnet18'.")
+        if not math.isfinite(input_bias_margin) or input_bias_margin < 0:
+            raise ValueError("input_bias_margin must be finite and non-negative.")
         self.pad_id = pad_id
+        self.image_size = image_size
         self.encoder_type = encoder
+        self.input_bias = input_bias
+        self.input_bias_margin = input_bias_margin
         if encoder == "vit":
             self.image_encoder = VisionTransformerEncoder(
                 image_size,
@@ -153,9 +167,16 @@ class Stage2SlotFiller(nn.Module):
         images: torch.Tensor,
         skeleton_input_ids: torch.Tensor,
         target_padding_mask: torch.Tensor | None = None,
+        regions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if skeleton_input_ids.shape[1] > self.skeleton_position_embedding.shape[1]:
             raise ValueError("Skeleton sequence exceeds the configured maximum length.")
+        if self.input_bias == "region":
+            if regions is None:
+                raise ValueError("Region-biased Stage 2 input requires one region per image.")
+            images = crop_resize_regions(
+                images, regions, self.image_size, self.input_bias_margin
+            )
         memory = self._encode_memory(images)
         target = self.skeleton_embedding(skeleton_input_ids)
         target = target + self.skeleton_position_embedding[:, : skeleton_input_ids.shape[1]]

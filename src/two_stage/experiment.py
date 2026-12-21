@@ -39,6 +39,11 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError("Milestone 3 keeps guidance loss disabled.")
     if config.get("stage2", {}).get("triplet_loss_weight", 0) != 0:
         raise ValueError("Milestone 3 keeps triplet loss disabled.")
+    input_bias = config.get("stage2", {}).get("input_bias", "none")
+    if input_bias not in {"none", "region"}:
+        raise ValueError("stage2.input_bias must be 'none' or 'region'.")
+    if input_bias == "region" and config.get("stage2", {}).get("encoder") != "resnet18":
+        raise ValueError("stage2.input_bias='region' currently requires stage2.encoder=resnet18.")
     return config
 
 
@@ -123,6 +128,7 @@ def slot_loader(
     workers: int,
     shuffle: bool,
     max_skeleton_length: int | None = None,
+    input_bias: str = "none",
 ) -> DataLoader:
     if not records:
         raise ValueError("Cannot construct a Stage 2 loader from an empty split.")
@@ -136,6 +142,7 @@ def slot_loader(
             input_vocab,
             component_vocab,
             max_skeleton_length=max_skeleton_length,
+            input_bias=input_bias,
         )
     ]
     if not instances:

@@ -60,6 +60,7 @@ The exact run arguments and metrics are recorded in `command.md` and the respect
 |---|---|---|
 | 2026-12-19 Stage 1 ViT分類 (m4a) | [two_stage_m4a_vit_classifier.yaml](../configs/two_stage_m4a_vit_classifier.yaml)、`outputs/261219_two_stage_m4a_vit_cls/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 2は `outputs/261206_two_stage_m36_gzsl/unseen_character/stage2/best.pt` を再利用。 |
 | 2026-12-20 Stage 2 ResNet分類 (m4b) | [two_stage_m4b_resnet_stage2.yaml](../configs/two_stage_m4b_resnet_stage2.yaml)、`outputs/261220_two_stage_m4b_resnet_s2/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 1は `outputs/261206_two_stage_m36_gzsl/unseen_character/stage1/best.pt` を再利用し、Stage 2をResNet-18 layer3で再学習。 |
+| 2026-12-21 Stage 2 region-bias (m4c) | [two_stage_m4c_region_bias.yaml](../configs/two_stage_m4c_region_bias.yaml)、`outputs/261221_two_stage_m4c_region_bias/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 1はm3.6 ResNet checkpointを再利用し、Stage 2をResNet-18 layer3・スロット領域cropで再学習。 |
 
 ## Proposed Fixed 592-Bit Tree Format
 

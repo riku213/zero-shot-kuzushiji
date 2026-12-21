@@ -37,6 +37,7 @@ from src.two_stage.evaluate import (
     evaluation_strata,
     _e2e_metric_pack,
     load_stage2_checkpoint,
+    _predict_components,
     write_csv,
 )
 from src.two_stage.experiment import skeleton_vocabulary, stage2_vocabularies, write_split_manifest
@@ -51,6 +52,11 @@ from src.two_stage.models.stage2_filler import (
     slot_only_cross_entropy,
 )
 from src.two_stage.pipeline.reconstruct import ReverseIDSIndex, tree_to_slot_positions
+from src.two_stage.region_bias import (
+    OPERATOR_CHILD_REGIONS,
+    crop_resize_regions,
+    skeleton_slot_regions,
+)
 from structured_codebook import IDSNode, parse_ids_expression
 
 
@@ -508,6 +514,105 @@ class TwoStageBaselineTests(unittest.TestCase):
         self.assertEqual(instances[2]["input_ids"], [3, 2, 4, 2, 1, 0])
         self.assertEqual([item["target_position"] for item in instances], [1, 3, 4])
         self.assertEqual([item["target_id"] for item in instances], [0, 0, 0])
+        region_instances = expand_filled_marker_instances(
+            record, input_vocab, component_vocab, 6, input_bias="region"
+        )
+        self.assertEqual(
+            [item["slot_region"] for item in region_instances],
+            [
+                (0.0, 0.0, 1.0, 0.5),
+                (0.0, 0.5, 0.5, 1.0),
+                (0.5, 0.5, 1.0, 1.0),
+            ],
+        )
+
+    def test_skeleton_region_geometry_for_operators_and_depth_zero(self) -> None:
+        nested = skeleton_slot_regions(["⿱", "□", "⿰", "□", "□"])
+        self.assertEqual(
+            nested,
+            [
+                (0.0, 0.0, 1.0, 0.5),
+                (0.0, 0.5, 0.5, 1.0),
+                (0.5, 0.5, 1.0, 1.0),
+            ],
+        )
+        self.assertEqual(skeleton_slot_regions(["□"]), [(0.0, 0.0, 1.0, 1.0)])
+        self.assertEqual(
+            skeleton_slot_regions(["⿴", "□", "□"]),
+            [(0.0, 0.0, 1.0, 1.0), (0.25, 0.25, 0.75, 0.75)],
+        )
+        self.assertEqual(
+            skeleton_slot_regions(["⿲", "□", "□", "□"]),
+            [
+                (0.0, 0.0, 1 / 3, 1.0),
+                (1 / 3, 0.0, 2 / 3, 1.0),
+                (2 / 3, 0.0, 1.0, 1.0),
+            ],
+        )
+        full_region = (0.0, 0.0, 1.0, 1.0)
+        enclosure_child_regions = {
+            "⿵": (full_region, (0.2, 0.35, 0.8, 1.0)),
+            "⿶": (full_region, (0.2, 0.0, 0.8, 0.65)),
+            "⿷": (full_region, (0.35, 0.2, 1.0, 0.8)),
+            "⿸": (full_region, (0.3, 0.3, 1.0, 1.0)),
+            "⿹": (full_region, (0.0, 0.3, 0.7, 1.0)),
+            "⿺": (full_region, (0.3, 0.0, 1.0, 0.7)),
+            "⿻": (full_region, full_region),
+        }
+        for operator, expected_regions in enclosure_child_regions.items():
+            with self.subTest(operator=operator):
+                self.assertEqual(
+                    skeleton_slot_regions([operator, "□", "□"]),
+                    list(expected_regions),
+                )
+        self.assertEqual(set(OPERATOR_CHILD_REGIONS), set(STRUCTURE_SYMBOLS))
+
+    def test_region_crop_resize_is_batched_and_returns_model_input_shape(self) -> None:
+        images = torch.stack(
+            [torch.zeros(3, 8, 8), torch.ones(3, 8, 8)], dim=0
+        )
+        regions = torch.tensor(
+            [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]],
+            dtype=torch.float32,
+        )
+
+        crops = crop_resize_regions(images, regions, output_size=16, margin=0.1)
+
+        self.assertEqual(tuple(crops.shape), (2, 3, 16, 16))
+        self.assertTrue(torch.equal(crops[0], torch.zeros_like(crops[0])))
+        self.assertTrue(torch.equal(crops[1], torch.ones_like(crops[1])))
+
+    def test_region_bias_evaluation_uses_expected_region_for_each_slot(self) -> None:
+        class RegionRecordingModel:
+            input_bias = "region"
+
+            def __init__(self) -> None:
+                self.regions: list[torch.Tensor] = []
+
+            def __call__(self, images, input_ids, regions=None):
+                self.regions.append(regions.cpu())
+                return torch.zeros((1, input_ids.shape[1], 2))
+
+        model = RegionRecordingModel()
+        predictions = _predict_components(
+            model,
+            torch.zeros(3, 8, 8),
+            ["⿱", "□", "⿰", "□", "□"],
+            {"□": 0, "<FILLED>": 1, "⿱": 2, "⿰": 3},
+            ["木", "日"],
+            torch.device("cpu"),
+        )
+
+        self.assertEqual(predictions, ["木", "木", "木"])
+        self.assertEqual(len(model.regions), 3)
+        self.assertEqual(
+            [tuple(region[0].tolist()) for region in model.regions],
+            [
+                (0.0, 0.0, 1.0, 0.5),
+                (0.0, 0.5, 0.5, 1.0),
+                (0.5, 0.5, 1.0, 1.0),
+            ],
+        )
 
     def test_model_output_vocabularies_are_separate_and_slot_loss_is_masked(self) -> None:
         stage1 = Stage1SkeletonClassifier(num_skeletons=3, pretrained=False, dropout=0)
@@ -621,12 +726,101 @@ class TwoStageBaselineTests(unittest.TestCase):
             pretrained=False,
             encoder="vit",
         ).eval()
+        images = torch.randn(1, 3, 32, 32)
+        input_ids = torch.tensor([[3, 1, 1]])
 
         with torch.no_grad():
-            memory = model._encode_memory(torch.randn(1, 3, 32, 32))
+            memory = model._encode_memory(images)
+            actual = model(images, input_ids)
+            target = model.skeleton_embedding(input_ids)
+            target = target + model.skeleton_position_embedding[:, : input_ids.shape[1]]
+            expected = model.output_projection(
+                model.decoder(
+                    target,
+                    memory,
+                    tgt_key_padding_mask=input_ids.eq(model.pad_id),
+                    memory_key_padding_mask=None,
+                )
+            )
 
         self.assertEqual(tuple(memory.shape), (1, 4, 16))
         self.assertIsInstance(model.memory_projection, torch.nn.Identity)
+        self.assertEqual(model.input_bias, "none")
+        self.assertTrue(torch.equal(actual, expected))
+
+    def test_region_bias_uses_one_encoder_call_for_the_whole_batch(self) -> None:
+        model = Stage2SlotFiller(
+            input_vocabulary_size=5,
+            component_vocabulary_size=7,
+            max_skeleton_length=3,
+            pad_id=0,
+            image_size=32,
+            d_model=16,
+            encoder_layers=1,
+            decoder_layers=1,
+            attention_heads=4,
+            feedforward_dim=32,
+            dropout=0,
+            pretrained=False,
+            encoder="resnet18",
+            encoder_feature_layer="layer3",
+            input_bias="region",
+            input_bias_margin=0.1,
+        ).eval()
+        encoder_inputs: list[tuple[int, ...]] = []
+        hook = model.image_encoder.register_forward_hook(
+            lambda _module, args, _output: encoder_inputs.append(tuple(args[0].shape))
+        )
+        images = torch.randn(2, 3, 32, 32)
+        input_ids = torch.tensor([[3, 1, 1], [3, 1, 1]])
+        regions = torch.tensor(
+            [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]]
+        )
+
+        with torch.no_grad():
+            logits = model(images, input_ids, regions=regions)
+        hook.remove()
+
+        self.assertEqual(tuple(logits.shape), (2, 3, 7))
+        self.assertEqual(encoder_inputs, [(2, 3, 32, 32)])
+        model_config = {
+            "image_size": 32,
+            "patch_size": 16,
+            "d_model": 16,
+            "encoder_layers": 1,
+            "decoder_layers": 1,
+            "attention_heads": 4,
+            "feedforward_dim": 32,
+            "dropout": 0.0,
+            "pretrained": False,
+            "encoder": "resnet18",
+            "encoder_feature_layer": "layer3",
+            "input_bias": "region",
+            "input_bias_margin": 0.1,
+            "max_skeleton_length": 3,
+            "pad_id": 0,
+        }
+        vocabularies = {
+            "input_vocab": {"<PAD>": 0, "□": 1, "<FILLED>": 2, "⿰": 3, "⿱": 4},
+            "component_vocab": {
+                "日": 0, "月": 1, "木": 2, "水": 3, "火": 4, "金": 5, "土": 6,
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkpoint_path = Path(temp_dir) / "region-stage2.pt"
+            torch.save(
+                {
+                    "model_config": model_config,
+                    "vocabularies": vocabularies,
+                    "state_dict": model.state_dict(),
+                    "experiment_config": {"data": {"image_size": 32}},
+                },
+                checkpoint_path,
+            )
+            loaded, _ = load_stage2_checkpoint(checkpoint_path, torch.device("cpu"))
+
+        self.assertEqual(loaded.input_bias, "region")
+        self.assertEqual(loaded.input_bias_margin, 0.1)
 
     def test_resnet18_feature_layers_return_spatial_feature_maps(self) -> None:
         images = torch.randn(1, 3, 128, 128)
@@ -732,6 +926,25 @@ class TwoStageBaselineTests(unittest.TestCase):
             self.assertIsInstance(batch["input_ids"], torch.Tensor)
             self.assertEqual(batch["input_ids"].shape, (2, 3))
 
+            region_loader = slot_loader(
+                [record],
+                {"<PAD>": 0, "□": 1, "<FILLED>": 2, "⿰": 3},
+                {"日": 0, "月": 1},
+                image_size=32,
+                batch_size=2,
+                workers=0,
+                shuffle=False,
+                max_skeleton_length=3,
+                input_bias="region",
+            )
+            region_batch = next(iter(region_loader))
+            self.assertEqual(tuple(region_batch["slot_region"].shape), (2, 4))
+            self.assertTrue(
+                torch.equal(
+                    region_batch["slot_region"],
+                    torch.tensor([[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]]),
+                )
+            )
     def test_depth_limited_unresolved_leaf_is_returned_without_indexing_missing_fallback(self) -> None:
         node = IDSNode("木")
 

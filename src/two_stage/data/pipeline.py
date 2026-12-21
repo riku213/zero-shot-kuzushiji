@@ -13,13 +13,14 @@ from PIL import Image, UnidentifiedImageError
 from torch.utils.data import Dataset
 
 from src.fare_pipeline import merge_ids_entries, read_ids_entries
-from src.structured_codebook import IDSNode, STRUCTURE_ARITY, STRUCTURE_SET, canonical_ids, parse_ids_expression
+from src.structured_codebook import IDSNode, STRUCTURE_SET, canonical_ids, parse_ids_expression
 from src.two_stage.pipeline.reconstruct import (
     SLOT,
     ReverseIDSIndex,
     tree_to_skeleton_components,
     tree_to_slot_positions,
 )
+from src.two_stage.region_bias import skeleton_slot_regions
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
@@ -303,9 +304,17 @@ def expand_filled_marker_instances(
     input_token_to_id: dict[str, int],
     component_to_id: dict[str, int],
     max_skeleton_length: int | None = None,
+    input_bias: str = "none",
 ) -> list[dict[str, Any]]:
+    if input_bias not in {"none", "region"}:
+        raise ValueError("input_bias must be 'none' or 'region'.")
+    if input_bias == "region" and len(record["skeleton"]) == 0:
+        raise ValueError("Region-biased Stage 2 input requires a non-empty skeleton.")
     skeleton = list(record["skeleton"])
     slot_positions = [index for index, token in enumerate(skeleton) if token == SLOT]
+    regions = skeleton_slot_regions(skeleton) if input_bias == "region" else []
+    if input_bias == "region" and len(regions) != len(record["components"]):
+        raise ValueError("Every skeleton slot must have exactly one component and region.")
     instances: list[dict[str, Any]] = []
     for slot_index, target_position in enumerate(slot_positions):
         state = skeleton[:]
@@ -329,6 +338,7 @@ def expand_filled_marker_instances(
                 "position_key": record.get("slot_positions", ["ROOT:0"] * len(record["components"]))[slot_index],
                 "slot_index": slot_index,
                 "num_slots": len(slot_positions),
+                **({"slot_region": regions[slot_index]} if input_bias == "region" else {}),
             }
         )
     return instances
@@ -370,11 +380,14 @@ class SlotInstanceDataset(Dataset[dict[str, Any]]):
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         instance = self.instances[index]
-        return {
+        item = {
             **instance,
             "input_ids": torch.tensor(instance["input_ids"], dtype=torch.long),
             "image": image_to_tensor(instance["image_path"], self.image_size),
         }
+        if "slot_region" in instance:
+            item["slot_region"] = torch.tensor(instance["slot_region"], dtype=torch.float32)
+        return item
 
 
 def _operator_depth(node: IDSNode) -> int:

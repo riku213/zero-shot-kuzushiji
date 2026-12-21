@@ -47,7 +47,12 @@ def _run_epoch(model, data_loader, optimizer, device: torch.device) -> tuple[flo
             input_ids = batch["input_ids"].to(device)
             positions = batch["target_position"].to(device)
             targets = batch["target_id"].to(device)
-            logits = model(images, input_ids)
+            regions = batch.get("slot_region")
+            logits = (
+                model(images, input_ids, regions=regions.to(device))
+                if regions is not None
+                else model(images, input_ids)
+            )
             loss = slot_only_cross_entropy(logits, positions, targets)
             predictions = logits[torch.arange(logits.shape[0], device=device), positions].argmax(dim=-1)
             correct = predictions.eq(targets)
@@ -118,6 +123,8 @@ def main() -> None:
         pretrained=bool(stage_config["pretrained"]),
         encoder=str(stage_config.get("encoder", "vit")),
         encoder_feature_layer=str(stage_config.get("encoder_feature_layer", "layer3")),
+        input_bias=str(stage_config.get("input_bias", "none")),
+        input_bias_margin=float(stage_config.get("input_bias_margin", 0.1)),
     ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -127,10 +134,12 @@ def main() -> None:
     train_loader = slot_loader(
         splits["train"], input_vocab, component_vocab, int(data_config["image_size"]),
         int(stage_config["batch_size"]), int(data_config["num_workers"]), True, max_skeleton_length,
+        str(stage_config.get("input_bias", "none")),
     )
     validation_loader = slot_loader(
         splits["validation"], input_vocab, component_vocab, int(data_config["image_size"]),
         int(stage_config["batch_size"]), int(data_config["num_workers"]), False, max_skeleton_length,
+        str(stage_config.get("input_bias", "none")),
     )
     output_dir = resolve_path(config["experiment"]["output_dir"]) / "stage2"
     output_dir.mkdir(parents=True, exist_ok=True)

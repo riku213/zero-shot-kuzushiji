@@ -26,6 +26,7 @@ from src.two_stage.experiment import (
 from src.two_stage.models.stage1_classifier import Stage1SkeletonClassifier
 from src.two_stage.models.stage2_filler import Stage2SlotFiller
 from src.two_stage.pipeline.reconstruct import SLOT, reconstruct
+from src.two_stage.region_bias import skeleton_slot_regions
 
 
 DEPTH_BUCKETS = {
@@ -137,12 +138,24 @@ def _predict_components(
 ) -> list[str]:
     state = list(skeleton)
     slot_positions = [index for index, token in enumerate(state) if token == SLOT]
+    regions = (
+        skeleton_slot_regions(skeleton)
+        if getattr(model, "input_bias", "none") == "region"
+        else []
+    )
+    if regions and len(regions) != len(slot_positions):
+        raise ValueError("Every skeleton slot must have exactly one expected region.")
     predictions: list[str] = []
-    for position in slot_positions:
+    for slot_index, position in enumerate(slot_positions):
         state_ids = torch.tensor(
             [[input_vocab[token] for token in state]], dtype=torch.long, device=device
         )
-        logits = model(image.unsqueeze(0).to(device), state_ids)
+        model_image = image.unsqueeze(0).to(device)
+        if regions:
+            region = torch.tensor([regions[slot_index]], dtype=torch.float32, device=device)
+            logits = model(model_image, state_ids, regions=region)
+        else:
+            logits = model(model_image, state_ids)
         component_id = int(logits[0, position].argmax(dim=-1))
         predictions.append(component_names[component_id])
         state[position] = "<FILLED>"
@@ -229,6 +242,8 @@ def load_stage2_checkpoint(path: Path, device: torch.device):
         pretrained=bool(model_config["pretrained"]),
         encoder=str(model_config.get("encoder", "vit")),
         encoder_feature_layer=str(model_config.get("encoder_feature_layer", "layer3")),
+        input_bias=str(model_config.get("input_bias", "none")),
+        input_bias_margin=float(model_config.get("input_bias_margin", 0.1)),
     )
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval(), vocabularies
@@ -837,6 +852,8 @@ def build_labnote_payload(
                 if stage_config["encoder"] == "resnet18"
                 else None
             ),
+            "stage2_input_bias": stage_config.get("input_bias", "none"),
+            "stage2_input_bias_margin": stage_config.get("input_bias_margin", 0.1),
             "glyph_code_mode": stage_config["glyph_code_mode"],
             "guidance_loss_weight": stage_config["guidance_loss_weight"],
             "triplet_loss_weight": stage_config["triplet_loss_weight"],
