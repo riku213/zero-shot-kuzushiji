@@ -109,6 +109,7 @@ class Stage2SlotFiller(nn.Module):
         encoder_feature_layer: str = "layer3",
         input_bias: str = "none",
         input_bias_margin: float = 0.1,
+        input_bias_resize: str = "stretch",
     ) -> None:
         super().__init__()
         if component_vocabulary_size < 1:
@@ -119,11 +120,14 @@ class Stage2SlotFiller(nn.Module):
             raise ValueError("Stage 2 input_bias='region' currently requires encoder='resnet18'.")
         if not math.isfinite(input_bias_margin) or input_bias_margin < 0:
             raise ValueError("input_bias_margin must be finite and non-negative.")
+        if input_bias_resize not in {"stretch", "pad"}:
+            raise ValueError("input_bias_resize must be 'stretch' or 'pad'.")
         self.pad_id = pad_id
         self.image_size = image_size
         self.encoder_type = encoder
         self.input_bias = input_bias
         self.input_bias_margin = input_bias_margin
+        self.input_bias_resize = input_bias_resize
         if encoder == "vit":
             self.image_encoder = VisionTransformerEncoder(
                 image_size,
@@ -175,7 +179,7 @@ class Stage2SlotFiller(nn.Module):
             if regions is None:
                 raise ValueError("Region-biased Stage 2 input requires one region per image.")
             images = crop_resize_regions(
-                images, regions, self.image_size, self.input_bias_margin
+                images, regions, self.image_size, self.input_bias_margin, self.input_bias_resize
             )
         memory = self._encode_memory(images)
         target = self.skeleton_embedding(skeleton_input_ids)

@@ -40,7 +40,7 @@ from src.two_stage.evaluate import (
     _predict_components,
     write_csv,
 )
-from src.two_stage.experiment import skeleton_vocabulary, stage2_vocabularies, write_split_manifest
+from src.two_stage.experiment import load_config, skeleton_vocabulary, stage2_vocabularies, write_split_manifest
 from src.two_stage.experiment import slot_loader
 from src.two_stage.train_stage1 import _run_epoch as run_stage1_epoch
 from src.two_stage.train_stage2 import _run_epoch as run_stage2_epoch
@@ -582,6 +582,105 @@ class TwoStageBaselineTests(unittest.TestCase):
         self.assertTrue(torch.equal(crops[0], torch.zeros_like(crops[0])))
         self.assertTrue(torch.equal(crops[1], torch.ones_like(crops[1])))
 
+    def test_region_pad_centers_crop_and_fills_from_crop_corners(self) -> None:
+        image = torch.full((1, 3, 128, 128), 10.0)
+        image[:, :, 0, 0] = 1.0
+        image[:, :, 0, 63] = 3.0
+        image[:, :, 127, 0] = 5.0
+        image[:, :, 127, 63] = 7.0
+        image[:, :, :, 64:] = 99.0
+        regions = torch.tensor([[0.0, 0.0, 0.5, 1.0]])
+
+        padded = crop_resize_regions(image, regions, 128, margin=0.0, resize="pad")
+
+        self.assertEqual(tuple(padded.shape), (1, 3, 128, 128))
+        self.assertTrue(torch.all(padded[:, :, :, :32] == 4.0))
+        self.assertTrue(torch.all(padded[:, :, :, 96:] == 4.0))
+        self.assertEqual(padded[0, 0, 64, 64].item(), 10.0)
+
+    def test_region_pad_matches_stretch_for_square_and_stretch_regression(self) -> None:
+        torch.manual_seed(42)
+        images = torch.randn(2, 3, 16, 16)
+        regions = torch.tensor([[0.0, 0.0, 1.0, 1.0], [0.25, 0.25, 0.75, 0.75]])
+        default = crop_resize_regions(images, regions, 16, margin=0.0)
+        stretch = crop_resize_regions(images, regions, 16, margin=0.0, resize="stretch")
+        padded = crop_resize_regions(images, regions, 16, margin=0.0, resize="pad")
+
+        self.assertTrue(torch.equal(default, stretch))
+        self.assertTrue(torch.equal(stretch, padded))
+
+        margin_regions = torch.tensor([[0.0, 0.0, 0.5, 1.0], [0.0, 0.5, 1.0, 1.0]])
+        old_centers = (torch.arange(16, dtype=images.dtype) + 0.5) / 16
+        x0 = torch.tensor([0.0, 0.0])
+        x1 = torch.tensor([0.55, 1.0])
+        y0 = torch.tensor([0.0, 0.45])
+        y1 = torch.tensor([1.0, 1.0])
+        xs = x0[:, None] + (x1 - x0)[:, None] * old_centers
+        ys = y0[:, None] + (y1 - y0)[:, None] * old_centers
+        old_grid = torch.stack(
+            (
+                (2 * xs - 1)[:, None, :].expand(-1, 16, -1),
+                (2 * ys - 1)[:, :, None].expand(-1, -1, 16),
+            ),
+            dim=-1,
+        )
+        old_output = torch.nn.functional.grid_sample(
+            images, old_grid, mode="bilinear", padding_mode="border", align_corners=False
+        )
+        actual = crop_resize_regions(images, margin_regions, 16, margin=0.1, resize="stretch")
+        self.assertTrue(torch.equal(actual, old_output))
+
+    def test_region_pad_handles_vertical_padding_in_mixed_batch(self) -> None:
+        images = torch.ones(2, 1, 8, 8)
+        images[0, :, 3:5, :4] = 0.0
+        images[1, :, :4, 3:5] = 0.0
+        regions = torch.tensor([[0.0, 0.0, 0.5, 1.0], [0.0, 0.0, 1.0, 0.5]])
+        padded = crop_resize_regions(images, regions, 8, margin=0.0, resize="pad")
+        self.assertEqual(tuple(padded.shape), (2, 1, 8, 8))
+        self.assertTrue(torch.all(padded[0, :, :, :2] == 1.0))
+        self.assertTrue(torch.all(padded[0, :, :, 6:] == 1.0))
+        self.assertTrue(torch.all(padded[1, :, :2, :] == 1.0))
+        self.assertTrue(torch.all(padded[1, :, 6:, :] == 1.0))
+        self.assertEqual(padded[0, 0, 4, 4].item(), 0.0)
+        self.assertEqual(padded[1, 0, 4, 4].item(), 0.0)
+
+    def test_region_pad_uses_pixel_aspect_ratio_and_handles_odd_padding(self) -> None:
+        image = torch.ones(1, 1, 8, 16)
+        image[:, :, 3:6, 6:10] = 0.0
+        square_pixels = torch.tensor([[0.0, 0.0, 0.5, 1.0]])
+        self.assertTrue(torch.equal(
+            crop_resize_regions(image, square_pixels, 9, margin=0, resize="pad"),
+            crop_resize_regions(image, square_pixels, 9, margin=0, resize="stretch"),
+        ))
+        padded = crop_resize_regions(
+            image, torch.tensor([[0.0, 0.0, 1.0, 1.0]]), 9, margin=0, resize="pad"
+        )
+        self.assertTrue(torch.all(padded[:, :, :2, :] == 1.0))
+        self.assertTrue(torch.all(padded[:, :, 6:, :] == 1.0))
+        self.assertEqual(padded[0, 0, 4, 4].item(), 0.0)
+
+    def test_region_pad_applies_margin_and_clips_at_image_edge(self) -> None:
+        image = torch.arange(64, dtype=torch.float32).reshape(1, 1, 8, 8)
+        actual = crop_resize_regions(
+            image, torch.tensor([[0.0, 0.0, 0.5, 1.0]]), 8, margin=0.1, resize="pad"
+        )
+        expected = crop_resize_regions(
+            image, torch.tensor([[0.0, 0.0, 0.55, 1.0]]), 8, margin=0.0, resize="pad"
+        )
+        self.assertTrue(torch.allclose(actual, expected))
+
+    def test_invalid_region_resize_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "resize"):
+            crop_resize_regions(torch.zeros(1, 1, 8, 8), torch.tensor([[0., 0., 1., 1.]]), 8, resize="invalid")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "config.yaml"
+            path.write_text(
+                "stage2:\n  input_mode: filled_marker\n  glyph_code_mode: none\n  input_bias_resize: invalid\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "input_bias_resize"):
+                load_config(path)
+
     def test_region_bias_evaluation_uses_expected_region_for_each_slot(self) -> None:
         class RegionRecordingModel:
             input_bias = "region"
@@ -707,6 +806,7 @@ class TwoStageBaselineTests(unittest.TestCase):
 
         self.assertEqual(loaded.encoder_type, "resnet18")
         self.assertEqual(loaded.image_encoder.feature_layer, "layer3")
+        self.assertEqual(loaded.input_bias_resize, "stretch")
         self.assertEqual(loaded_vocabularies, vocabularies)
 
     def test_stage2_vit_encoder_keeps_patch_memory_and_identity_projection(self) -> None:
@@ -766,10 +866,11 @@ class TwoStageBaselineTests(unittest.TestCase):
             encoder_feature_layer="layer3",
             input_bias="region",
             input_bias_margin=0.1,
+            input_bias_resize="pad",
         ).eval()
-        encoder_inputs: list[tuple[int, ...]] = []
+        encoder_inputs: list[torch.Tensor] = []
         hook = model.image_encoder.register_forward_hook(
-            lambda _module, args, _output: encoder_inputs.append(tuple(args[0].shape))
+            lambda _module, args, _output: encoder_inputs.append(args[0].detach().clone())
         )
         images = torch.randn(2, 3, 32, 32)
         input_ids = torch.tensor([[3, 1, 1], [3, 1, 1]])
@@ -782,7 +883,11 @@ class TwoStageBaselineTests(unittest.TestCase):
         hook.remove()
 
         self.assertEqual(tuple(logits.shape), (2, 3, 7))
-        self.assertEqual(encoder_inputs, [(2, 3, 32, 32)])
+        self.assertEqual(len(encoder_inputs), 1)
+        self.assertEqual(tuple(encoder_inputs[0].shape), (2, 3, 32, 32))
+        self.assertTrue(torch.equal(
+            encoder_inputs[0], crop_resize_regions(images, regions, 32, margin=0.1, resize="pad")
+        ))
         model_config = {
             "image_size": 32,
             "patch_size": 16,
@@ -797,6 +902,7 @@ class TwoStageBaselineTests(unittest.TestCase):
             "encoder_feature_layer": "layer3",
             "input_bias": "region",
             "input_bias_margin": 0.1,
+            "input_bias_resize": "pad",
             "max_skeleton_length": 3,
             "pad_id": 0,
         }
@@ -821,6 +927,7 @@ class TwoStageBaselineTests(unittest.TestCase):
 
         self.assertEqual(loaded.input_bias, "region")
         self.assertEqual(loaded.input_bias_margin, 0.1)
+        self.assertEqual(loaded.input_bias_resize, "pad")
 
     def test_resnet18_feature_layers_return_spatial_feature_maps(self) -> None:
         images = torch.randn(1, 3, 128, 128)

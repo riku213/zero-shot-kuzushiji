@@ -61,6 +61,13 @@ The exact run arguments and metrics are recorded in `command.md` and the respect
 | 2026-12-19 Stage 1 ViT分類 (m4a) | [two_stage_m4a_vit_classifier.yaml](../configs/two_stage_m4a_vit_classifier.yaml)、`outputs/261219_two_stage_m4a_vit_cls/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 2は `outputs/261206_two_stage_m36_gzsl/unseen_character/stage2/best.pt` を再利用。 |
 | 2026-12-20 Stage 2 ResNet分類 (m4b) | [two_stage_m4b_resnet_stage2.yaml](../configs/two_stage_m4b_resnet_stage2.yaml)、`outputs/261220_two_stage_m4b_resnet_s2/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 1は `outputs/261206_two_stage_m36_gzsl/unseen_character/stage1/best.pt` を再利用し、Stage 2をResNet-18 layer3で再学習。 |
 | 2026-12-21 Stage 2 region-bias (m4c) | [two_stage_m4c_region_bias.yaml](../configs/two_stage_m4c_region_bias.yaml)、`outputs/261221_two_stage_m4c_region_bias/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 1はm3.6 ResNet checkpointを再利用し、Stage 2をResNet-18 layer3・スロット領域cropで再学習。 |
+| 2026-12-21 Stage 2 region-bias 余白方式 (m4c ablation) | [two_stage_m4c_pad_ablation.yaml](../configs/two_stage_m4c_pad_ablation.yaml)、`outputs/261221_two_stage_m4c_pad_ablation/unseen_character/command.md` | 準備済み・未実行。入力は2026-10-18 median codebook、Stage 1はm3.6 ResNet checkpoint、Stage 2はResNet-18 layer3をアスペクト比保持・余白埋めで再学習。 |
+
+### M4c入力画像の可視化（2026-12-22）
+
+`conda activate kuzushiji` 後、リポジトリrootで `python -m src.two_stage.visualize_input_samples` を実行。上記M4c設定の入力データ・median codebookから分割を再構成し、両実験の分割マニフェストと照合した。未知テストのIDSあり・深さ1以上からseed 42で100レコードを選び、全218スロットを引き延ばし・余白方式の両方で保存した。checkpointの読み込み、学習、評価は行っていない。
+
+各出力先は `outputs/261221_two_stage_m4c_region_bias/unseen_character/input_image_samples/` と `outputs/261221_two_stage_m4c_pad_ablation/unseen_character/input_image_samples/`。各 `index.csv` の座標はマージン適用前の正規化座標であり、実際のcropには両方式とも0.1のマージンを適用する。画像は既存処理でImageNet正規化後にcropし、保存時に `画像 × std + mean` で逆正規化する。余白色は正規化後のcrop矩形四隅をチャネルごとに平均する。既存の同名画像やindexは上書きしないため、再実行時は別途保存先を確保する必要がある。
 
 ## Proposed Fixed 592-Bit Tree Format
 

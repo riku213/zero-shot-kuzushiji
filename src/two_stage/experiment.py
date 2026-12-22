@@ -44,6 +44,8 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError("stage2.input_bias must be 'none' or 'region'.")
     if input_bias == "region" and config.get("stage2", {}).get("encoder") != "resnet18":
         raise ValueError("stage2.input_bias='region' currently requires stage2.encoder=resnet18.")
+    if config.get("stage2", {}).get("input_bias_resize", "stretch") not in {"stretch", "pad"}:
+        raise ValueError("stage2.input_bias_resize must be 'stretch' or 'pad'.")
     return config
 
 

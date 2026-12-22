@@ -125,6 +125,7 @@ def main() -> None:
         encoder_feature_layer=str(stage_config.get("encoder_feature_layer", "layer3")),
         input_bias=str(stage_config.get("input_bias", "none")),
         input_bias_margin=float(stage_config.get("input_bias_margin", 0.1)),
+        input_bias_resize=str(stage_config.get("input_bias_resize", "stretch")),
     ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),

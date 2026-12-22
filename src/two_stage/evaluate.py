@@ -244,6 +244,7 @@ def load_stage2_checkpoint(path: Path, device: torch.device):
         encoder_feature_layer=str(model_config.get("encoder_feature_layer", "layer3")),
         input_bias=str(model_config.get("input_bias", "none")),
         input_bias_margin=float(model_config.get("input_bias_margin", 0.1)),
+        input_bias_resize=str(model_config.get("input_bias_resize", "stretch")),
     )
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval(), vocabularies
@@ -854,6 +855,7 @@ def build_labnote_payload(
             ),
             "stage2_input_bias": stage_config.get("input_bias", "none"),
             "stage2_input_bias_margin": stage_config.get("input_bias_margin", 0.1),
+            "stage2_input_bias_resize": stage_config.get("input_bias_resize", "stretch"),
             "glyph_code_mode": stage_config["glyph_code_mode"],
             "guidance_loss_weight": stage_config["guidance_loss_weight"],
             "triplet_loss_weight": stage_config["triplet_loss_weight"],
@@ -1042,6 +1044,7 @@ def main() -> None:
     payload = build_labnote_payload(
         config, metrics, experiment_id, checkpoint_path, data_summary, stage1_path
     )
+    payload["conditions"]["stage2_input_bias_resize"] = model.input_bias_resize
     yaml_path.parent.mkdir(parents=True, exist_ok=True)
     yaml_path.write_text(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8")
     write_json(
