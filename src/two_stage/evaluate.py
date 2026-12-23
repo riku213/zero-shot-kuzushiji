@@ -808,6 +808,12 @@ def _flatten_labnote_metrics(metrics: dict[str, Any], split_name: str = "random"
             "stage2.slot_exact_match", "char.accuracy_oracle", "char.accuracy_e2e",
             "dict.hit_rate", "dict.hit_rate_e2e",
         ):
+            if (
+                stratum == "kanji"
+                and key == "stage1.skeleton_accuracy"
+                and "stage1.kanji.skeleton_accuracy" in metrics.get("stage1", {})
+            ):
+                continue
             flat.append(
                 {
                     "key": f"{split_name}.{stratum}.{key}",

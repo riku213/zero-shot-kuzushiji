@@ -217,12 +217,31 @@ class Stage1GeneratorTests(unittest.TestCase):
                 "by_depth": {},
                 "kanji_by_root_operator": {"⿰": {"stage1.skeleton_accuracy": 25}},
             },
+            "strata": {"kanji": {"stage1.skeleton_accuracy": 50}},
             "recognition_paths": {"unseen_character": result, "seen_character": result},
         }
-        flattened = {item["key"]: item["value"] for item in _flatten_labnote_metrics(metrics, "unseen_character")}
+        items = _flatten_labnote_metrics(metrics, "unseen_character")
+        flattened = {item["key"]: item["value"] for item in items}
+        self.assertEqual(len(items), len(flattened))
+        self.assertEqual(flattened["unseen_character.kanji.stage1.skeleton_accuracy"], 50)
         self.assertEqual(flattened["unseen_character.kanji.e2e_paths.direct_share"], 100)
         self.assertEqual(flattened["seen_character.kanji.e2e_paths.dictionary_hit_share"], 50)
         self.assertEqual(flattened["unseen_character.kanji.root_U2FF0.stage1.skeleton_accuracy"], 25)
+        del metrics["strata"]
+        standalone = _flatten_labnote_metrics(metrics, "unseen_character")
+        self.assertEqual(
+            next(item["value"] for item in standalone
+                 if item["key"] == "unseen_character.kanji.stage1.skeleton_accuracy"),
+            50,
+        )
+        del metrics["stage1"]
+        metrics["strata"] = {"kanji": {"stage1.skeleton_accuracy": 75}}
+        strata_only = _flatten_labnote_metrics(metrics, "unseen_character")
+        self.assertEqual(
+            next(item["value"] for item in strata_only
+                 if item["key"] == "unseen_character.kanji.stage1.skeleton_accuracy"),
+            75,
+        )
 
 
 if __name__ == "__main__":

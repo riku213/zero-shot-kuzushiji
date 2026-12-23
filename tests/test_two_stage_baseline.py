@@ -1244,7 +1244,17 @@ class TwoStageBaselineTests(unittest.TestCase):
                     "patch_size": 16,
                 },
             }
-            metrics["strata"] = {"kanji": {"classes": 1, "samples": 1, **metrics["overall"]}}
+            metrics["stage1"] = {
+                "stage1.skeleton_accuracy": 100.0,
+                "stage1.kanji.skeleton_accuracy": 100.0,
+                "by_depth": {"depth1": {"stage1.skeleton_accuracy": 100.0}},
+                "kanji_by_depth": {"depth1": {"stage1.skeleton_accuracy": 100.0}},
+                "kanji_by_root_operator": {"⿰": {"stage1.skeleton_accuracy": 100.0}},
+            }
+            metrics["strata"] = _stratified_metrics(
+                rows, [], {str(image_path): ["⿰", "□", "□"]},
+                [{"components": ["日", "月"]}],
+            )
             metrics["position"] = _position_metrics(
                 rows,
                 [],
@@ -1255,6 +1265,13 @@ class TwoStageBaselineTests(unittest.TestCase):
             }
             metrics["gzsl"] = {
                 "kanji": {"classes": 2, "samples": 2, "char.accuracy_oracle": 50.0}
+            }
+            metrics["recognition_paths"] = {
+                group: {
+                    "correct": 1, "dictionary_hit_correct": 1, "direct_correct": 0,
+                    "dictionary_hit_share": 100.0, "direct_share": 0.0,
+                }
+                for group in ("unseen_character", "seen_character")
             }
             metrics["component_frequency"] = {
                 "bands": {
@@ -1275,6 +1292,11 @@ class TwoStageBaselineTests(unittest.TestCase):
                 )
             )
             metric_keys = {item["key"] for item in payload["metrics"]}
+            self.assertEqual(
+                sum(item["key"] == "unseen_character.kanji.stage1.skeleton_accuracy"
+                    for item in payload["metrics"]),
+                1,
+            )
             self.assertIn("unseen_character.depth1plus.stage2.slot_accuracy", metric_keys)
             self.assertIn(
                 "unseen_character.depth1plus.position_novel.stage2.slot_accuracy",
