@@ -24,6 +24,13 @@ from src.two_stage.experiment import (
     write_json,
 )
 from src.two_stage.models.stage1_classifier import Stage1SkeletonClassifier
+from src.two_stage.models.stage1_generator import (
+    GENERATOR_TOKENS,
+    PAD_ID,
+    Stage1SkeletonGenerator,
+    build_stage1_generator,
+    teacher_forcing_batch,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -96,6 +103,59 @@ def _skeleton_key(skeleton: list[str] | tuple[str, ...]) -> str:
     return json.dumps(list(skeleton), ensure_ascii=False)
 
 
+def _run_generator_epoch(
+    model: Stage1SkeletonGenerator,
+    data_loader,
+    optimizer: torch.optim.Optimizer | None,
+    device: torch.device,
+) -> tuple[float, float, float]:
+    training = optimizer is not None
+    model.train(training)
+    total_loss = 0.0
+    loss_tokens = 0
+    total = 0
+    correct = 0
+    kanji_total = 0
+    kanji_correct = 0
+    context = torch.enable_grad() if training else torch.no_grad()
+    with context:
+        for batch in tqdm(data_loader, desc="train" if training else "validation", leave=False):
+            skeletons = batch["skeleton"]
+            images = batch["image"].to(device)
+            valid = [index for index, skeleton in enumerate(skeletons)
+                     if len(skeleton) <= model.max_skeleton_length]
+            if training and len(valid) != len(skeletons):
+                raise ValueError("A training skeleton exceeds Stage 1 max_skeleton_length.")
+            if valid:
+                inputs, targets = teacher_forcing_batch(
+                    [skeletons[index] for index in valid], model.max_skeleton_length, device
+                )
+                logits = model(images[valid], inputs)
+                loss = nn.functional.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), ignore_index=PAD_ID
+                )
+                if optimizer is not None:
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    optimizer.step()
+                token_count = int(targets.ne(PAD_ID).sum())
+                total_loss += float(loss.detach()) * token_count
+                loss_tokens += token_count
+            if training:
+                matches = ((logits.argmax(dim=-1) == targets) | targets.eq(PAD_ID)).all(dim=1).tolist()
+            else:
+                predictions = model.generate(images)
+                matches = [prediction == target for prediction, target in zip(predictions, skeletons)]
+            has_ids = batch.get("has_ids", [True] * len(skeletons))
+            total += len(skeletons)
+            correct += sum(matches)
+            kanji_total += sum(bool(value) for value in has_ids)
+            kanji_correct += sum(match and bool(value) for match, value in zip(matches, has_ids))
+    if not loss_tokens:
+        raise ValueError("No skeletons fit within Stage 1 max_skeleton_length for loss computation.")
+    return total_loss / loss_tokens, correct / max(1, total), kanji_correct / max(1, kanji_total)
+
+
 def main() -> None:
     args = parse_args()
     config = load_config(args.config.resolve())
@@ -114,7 +174,12 @@ def main() -> None:
     stage_config = config["stage1"]
     data_config = config["data"]
     device = torch.device(args.device)
-    model = Stage1SkeletonClassifier(
+    generator = stage_config.get("model_type", "classifier") == "generator"
+    if stage_config.get("model_type", "classifier") not in {"classifier", "generator"}:
+        raise ValueError("stage1.model_type must be 'classifier' or 'generator'.")
+    if generator and max(len(record["skeleton"]) for record in splits["train"]) > int(stage_config["max_skeleton_length"]):
+        raise ValueError("Training data contains a skeleton longer than stage1.max_skeleton_length.")
+    model = (build_stage1_generator(stage_config, int(data_config["image_size"])) if generator else Stage1SkeletonClassifier(
         len(skeleton_to_id),
         encoder=str(stage_config.get("encoder", "resnet18")),
         pretrained=bool(stage_config.get("pretrained", True)),
@@ -126,7 +191,7 @@ def main() -> None:
         encoder_layers=int(stage_config.get("encoder_layers", 12)),
         encoder_attention_heads=int(stage_config.get("encoder_attention_heads", 12)),
         encoder_feedforward_dim=int(stage_config.get("encoder_feedforward_dim", 3072)),
-    ).to(device)
+    )).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(stage_config["learning_rate"]),
@@ -144,7 +209,8 @@ def main() -> None:
     validation_loader.collate_fn = stage1_collate
     output_dir = output_dir / "stage1"
     output_dir.mkdir(parents=True, exist_ok=True)
-    run = start_wandb(config, "stage1-skeleton-classifier")
+    run_name = "stage1-skeleton-generator" if generator else "stage1-skeleton-classifier"
+    run = start_wandb(config, run_name)
     best_accuracy = -1.0
     best_epoch = 0
     epochs_without_improvement = 0
@@ -160,12 +226,20 @@ def main() -> None:
             }
         )
         for epoch in range(1, int(stage_config["epochs"]) + 1):
-            train_loss, train_accuracy, train_kanji_accuracy = _run_epoch(
-                model, train_loader, optimizer, device, skeleton_to_id
-            )
-            validation_loss, validation_accuracy, validation_kanji_accuracy = _run_epoch(
-                model, validation_loader, None, device, skeleton_to_id
-            )
+            if isinstance(model, Stage1SkeletonGenerator):
+                train_loss, train_accuracy, train_kanji_accuracy = _run_generator_epoch(
+                    model, train_loader, optimizer, device
+                )
+                validation_loss, validation_accuracy, validation_kanji_accuracy = _run_generator_epoch(
+                    model, validation_loader, None, device
+                )
+            else:
+                train_loss, train_accuracy, train_kanji_accuracy = _run_epoch(
+                    model, train_loader, optimizer, device, skeleton_to_id
+                )
+                validation_loss, validation_accuracy, validation_kanji_accuracy = _run_epoch(
+                    model, validation_loader, None, device, skeleton_to_id
+                )
             metrics = {
                 "epoch": epoch,
                 "stage1/train_loss": train_loss,
@@ -177,8 +251,9 @@ def main() -> None:
             }
             run.log(metrics, step=epoch)
             print(metrics)
-            if validation_kanji_accuracy > best_accuracy + min_delta:
-                best_accuracy = validation_kanji_accuracy
+            selection_accuracy = validation_accuracy if generator else validation_kanji_accuracy
+            if selection_accuracy > best_accuracy + min_delta:
+                best_accuracy = selection_accuracy
                 best_epoch = epoch
                 epochs_without_improvement = 0
                 save_checkpoint(
@@ -187,7 +262,11 @@ def main() -> None:
                     optimizer,
                     epoch,
                     stage_config,
-                    {"skeleton_to_id": skeleton_to_id, "id_to_skeleton": id_to_skeleton},
+                    {
+                        "skeleton_to_id": skeleton_to_id,
+                        "id_to_skeleton": id_to_skeleton,
+                        **({"generator_tokens": GENERATOR_TOKENS} if generator else {}),
+                    },
                     config,
                 )
             else:
@@ -199,14 +278,15 @@ def main() -> None:
         model.load_state_dict(checkpoint["state_dict"])
         run.log(
             {
-                "stage1/best_validation_kanji_skeleton_accuracy": best_accuracy,
+                ("stage1/best_validation_skeleton_accuracy" if generator
+                 else "stage1/best_validation_kanji_skeleton_accuracy"): best_accuracy,
                 "stage1/best_epoch": best_epoch,
                 "stage1/stopped_epoch": epoch,
             }
         )
         import wandb
 
-        artifact = wandb.Artifact("stage1-skeleton-classifier", type="model")
+        artifact = wandb.Artifact(run_name, type="model")
         artifact.add_file(str(output_dir / "best.pt"))
         run.log_artifact(artifact)
         write_json(output_dir / "summary.json", {"git": git_metadata(), "data": summary})

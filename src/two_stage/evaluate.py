@@ -24,6 +24,7 @@ from src.two_stage.experiment import (
     write_json,
 )
 from src.two_stage.models.stage1_classifier import Stage1SkeletonClassifier
+from src.two_stage.models.stage1_generator import GENERATOR_TOKENS, build_stage1_generator
 from src.two_stage.models.stage2_filler import Stage2SlotFiller
 from src.two_stage.pipeline.reconstruct import SLOT, reconstruct
 from src.two_stage.region_bias import skeleton_slot_regions
@@ -125,6 +126,22 @@ def _e2e_metric_pack(rows: list[dict[str, Any]]) -> dict[str, float | int]:
         "classes": len({row["char"] for row in rows}),
         "char.accuracy_e2e": 100.0 * sum(row["character_correct"] for row in rows) / max(1, count),
         "dict.hit_rate_e2e": 100.0 * sum(row["dictionary_hit"] for row in rows) / max(1, count),
+    }
+
+
+def _recognition_path_metrics(rows: list[dict[str, Any]]) -> dict[str, float | int]:
+    correct = [row for row in rows if row["has_ids"] and row["character_correct"]]
+    dictionary = sum(bool(row["dictionary_hit"]) for row in correct)
+    direct = sum(
+        row["predicted_skeleton"] == [SLOT] and row["predicted_components"] == [row["char"]]
+        for row in correct
+    )
+    return {
+        "correct": len(correct),
+        "dictionary_hit_correct": dictionary,
+        "direct_correct": direct,
+        "dictionary_hit_share": 100.0 * dictionary / max(1, len(correct)),
+        "direct_share": 100.0 * direct / max(1, len(correct)),
     }
 
 
@@ -252,12 +269,20 @@ def load_stage2_checkpoint(path: Path, device: torch.device):
 
 @torch.no_grad()
 def evaluate_stage1_checkpoint(
-    path: Path, records: list[dict[str, Any]], image_size: int, device: torch.device
+    path: Path, records: list[dict[str, Any]], image_size: int, device: torch.device,
+    stage2_max_skeleton_length: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     vocabularies = checkpoint["vocabularies"]
     model_config = checkpoint["model_config"]
-    model = Stage1SkeletonClassifier(
+    generator = model_config.get("model_type", "classifier") == "generator"
+    if model_config.get("model_type", "classifier") not in {"classifier", "generator"}:
+        raise ValueError("Unsupported Stage 1 checkpoint model_type.")
+    if generator and vocabularies.get("generator_tokens") != GENERATOR_TOKENS:
+        raise ValueError("Stage 1 generator checkpoint vocabulary does not match the current vocabulary.")
+    if generator and stage2_max_skeleton_length is not None and int(model_config["max_skeleton_length"]) > stage2_max_skeleton_length:
+        raise ValueError("Stage 1 generator max_skeleton_length exceeds the Stage 2 checkpoint limit.")
+    model = (build_stage1_generator(model_config, image_size) if generator else Stage1SkeletonClassifier(
         len(vocabularies["skeleton_to_id"]),
         encoder=str(model_config.get("encoder", "resnet18")),
         pretrained=bool(model_config.get("pretrained", True)),
@@ -269,12 +294,14 @@ def evaluate_stage1_checkpoint(
         encoder_layers=int(model_config.get("encoder_layers", 12)),
         encoder_attention_heads=int(model_config.get("encoder_attention_heads", 12)),
         encoder_feedforward_dim=int(model_config.get("encoder_feedforward_dim", 3072)),
-    ).to(device)
+    )).to(device)
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
     id_to_skeleton = vocabularies["id_to_skeleton"]
     skeleton_to_id = vocabularies["skeleton_to_id"]
     counts = {bucket: {"correct": 0, "total": 0} for bucket in DEPTH_BUCKETS}
+    kanji_counts = {bucket: {"correct": 0, "total": 0} for bucket in DEPTH_BUCKETS}
+    root_counts: dict[str, dict[str, int]] = {}
     total_correct = 0
     kanji_correct = 0
     kanji_total = 0
@@ -284,8 +311,11 @@ def evaluate_stage1_checkpoint(
     for batch in tqdm(loader, desc="stage1 skeleton evaluation", leave=False):
         target = [tokens[0] for tokens in batch["skeleton"]]
         key = json.dumps(target, ensure_ascii=False)
-        logits = model(batch["image"].to(device))
-        predicted = id_to_skeleton[int(logits.argmax(dim=1))]
+        if generator:
+            predicted = model.generate(batch["image"].to(device))[0]
+        else:
+            logits = model(batch["image"].to(device))
+            predicted = id_to_skeleton[int(logits.argmax(dim=1))]
         correct = predicted == target
         image_path = batch["image_path"][0]
         predictions[image_path] = predicted
@@ -293,12 +323,20 @@ def evaluate_stage1_checkpoint(
         is_kanji = bool(batch.get("has_ids", [True])[0])
         kanji_total += int(is_kanji)
         kanji_correct += int(correct and is_kanji)
+        if is_kanji:
+            root = target[0]
+            root_count = root_counts.setdefault(root, {"correct": 0, "total": 0})
+            root_count["total"] += 1
+            root_count["correct"] += int(correct)
         unseen_skeletons += int(key not in skeleton_to_id)
         depth = int(batch["depth"][0])
         for bucket, predicate in DEPTH_BUCKETS.items():
             if predicate(depth):
                 counts[bucket]["total"] += 1
                 counts[bucket]["correct"] += int(correct)
+                if is_kanji:
+                    kanji_counts[bucket]["total"] += 1
+                    kanji_counts[bucket]["correct"] += int(correct)
                 break
     total = len(records)
     return {
@@ -312,6 +350,20 @@ def evaluate_stage1_checkpoint(
                 "stage1.skeleton_accuracy": 100.0 * values["correct"] / max(1, values["total"]),
             }
             for bucket, values in counts.items()
+        },
+        "kanji_by_depth": {
+            bucket: {
+                "samples": values["total"],
+                "stage1.skeleton_accuracy": 100.0 * values["correct"] / max(1, values["total"]),
+            }
+            for bucket, values in kanji_counts.items()
+        },
+        "kanji_by_root_operator": {
+            root: {
+                "samples": values["total"],
+                "stage1.skeleton_accuracy": 100.0 * values["correct"] / max(1, values["total"]),
+            }
+            for root, values in root_counts.items()
         },
     }, predictions
 
@@ -720,6 +772,25 @@ def _flatten_labnote_metrics(metrics: dict[str, Any], split_name: str = "random"
                     "unit": "%",
                 }
             )
+        if "stage1.kanji.skeleton_accuracy" in metrics["stage1"]:
+            flat.append({
+                "key": f"{split_name}.kanji.stage1.skeleton_accuracy",
+                "value": round(float(metrics["stage1"]["stage1.kanji.skeleton_accuracy"]), 2),
+                "unit": "%",
+            })
+        for depth_name, packed in metrics["stage1"].get("kanji_by_depth", {}).items():
+            flat.append({
+                "key": f"{split_name}.kanji.{depth_name}.stage1.skeleton_accuracy",
+                "value": round(float(packed["stage1.skeleton_accuracy"]), 2),
+                "unit": "%",
+            })
+        for root, packed in metrics["stage1"].get("kanji_by_root_operator", {}).items():
+            root_key = "slot" if root == SLOT else f"U{ord(root):04X}"
+            flat.append({
+                "key": f"{split_name}.kanji.root_{root_key}.stage1.skeleton_accuracy",
+                "value": round(float(packed["stage1.skeleton_accuracy"]), 2),
+                "unit": "%",
+            })
     for key in STAGE2_METRIC_KEYS:
         flat.append({"key": key, "value": round(float(metrics["overall"][key]), 2), "unit": "%"})
     for depth_name, packed in metrics["by_depth"].items():
@@ -791,6 +862,13 @@ def _flatten_labnote_metrics(metrics: dict[str, Any], split_name: str = "random"
                 },
             ]
         )
+    for group, packed in metrics.get("recognition_paths", {}).items():
+        for key, value in packed.items():
+            flat.append({
+                "key": f"{group}.kanji.e2e_paths.{key}",
+                "value": round(float(value), 2) if key.endswith("_share") else int(value),
+                "unit": "%" if key.endswith("_share") else "count",
+            })
     keys = [item["key"] for item in flat]
     if len(keys) != len(set(keys)):
         raise ValueError("labnote metrics contains duplicate keys.")
@@ -821,6 +899,9 @@ def build_labnote_payload(
         },
         "conditions": {
             "split": experiment_config["split"],
+            "stage1_model_type": config["stage1"].get("model_type", "classifier"),
+            "stage1_beam_width": config["stage1"].get("beam_width"),
+            "stage1_max_skeleton_length": config["stage1"].get("max_skeleton_length"),
             "stage1_encoder": config["stage1"].get("encoder", "resnet18"),
             "stage1_pretrained": config["stage1"].get("pretrained", True),
             "stage1_encoder_feature_layer": (
@@ -952,7 +1033,8 @@ def main() -> None:
     if not stage1_path.is_file():
         raise FileNotFoundError(f"Stage 1 checkpoint not found: {stage1_path}")
     metrics["stage1"], stage1_predictions = evaluate_stage1_checkpoint(
-        stage1_path, splits["test"], int(config["data"]["image_size"]), device
+        stage1_path, splits["test"], int(config["data"]["image_size"]), device,
+        model.skeleton_position_embedding.shape[1],
     )
     e2e_rows = evaluate_end_to_end(
         model, splits["test"], stage1_predictions, reverse_index,
@@ -995,7 +1077,8 @@ def main() -> None:
             int(config["data"]["image_size"]), device,
         )
         seen_stage1, seen_predictions = evaluate_stage1_checkpoint(
-            stage1_path, splits["test_seen"], int(config["data"]["image_size"]), device
+            stage1_path, splits["test_seen"], int(config["data"]["image_size"]), device,
+            model.skeleton_position_embedding.shape[1],
         )
         seen_e2e_rows = evaluate_end_to_end(
             model, splits["test_seen"], seen_predictions, reverse_index,
@@ -1036,6 +1119,10 @@ def main() -> None:
         ) + sum(stage1_predictions[row["image_path"]] == row["skeleton"] for row in rows if row["has_ids"])
         gzsl_pack["stage1.skeleton_accuracy"] = 100.0 * gzsl_correct_stage1 / max(1, len(gzsl_oracle_rows))
         metrics["gzsl"] = {"kanji": gzsl_pack}
+    metrics["recognition_paths"] = {
+        "unseen_character": _recognition_path_metrics(e2e_rows),
+        **({"seen_character": _recognition_path_metrics(seen_e2e_rows)} if "test_seen" in splits else {}),
+    }
     experiment_id = args.experiment_id or config["tracking"].get("result_id") or f"two-stage-{date.today():%y%m%d}"
     yaml_path = args.output or config["tracking"].get("result_yaml")
     yaml_path = Path(yaml_path) if yaml_path else output_dir / f"result_{experiment_id}.yaml"
