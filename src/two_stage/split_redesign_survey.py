@@ -161,6 +161,44 @@ def frequency_split(
     return non_kanji + kanji[:known_kanji], remaining[1::2], remaining[::2]
 
 
+def partition_metrics(
+    counts: Counter[str], classes: dict[str, dict[str, Any]], ratio: float,
+    known: list[str], validation: list[str], unseen: list[str],
+) -> dict[str, Any]:
+    train_components = {part for c in known for part in classes[c]["components"]}
+    train_positions = {
+        (part, position) for c in known
+        for part, position in zip(classes[c]["components"], classes[c]["slot_positions"])
+    }
+    unseen_components = {part for c in unseen for part in classes[c]["components"]}
+    labels: Counter[str] = Counter()
+    for c in unseen:
+        labels.update({
+            label: amount * counts[c]
+            for label, amount in Counter(classify_slot_positions(
+                classes[c]["components"], classes[c]["slot_positions"],
+                train_components, train_positions,
+            )).items()
+        })
+    slots = sum(labels.values())
+    return {
+        "known_classes_all": len(known), "known_classes_kanji": sum(is_kanji(c) for c in known),
+        "known_train_samples_all": sum(counts[c] - held_out_count(counts[c], ratio) for c in known),
+        "known_train_samples_kanji": sum(counts[c] - held_out_count(counts[c], ratio) for c in known if is_kanji(c)),
+        "test_seen_samples": sum(held_out_count(counts[c], ratio) for c in known),
+        "validation_classes": len(validation), "validation_samples": sum(counts[c] for c in validation),
+        "unseen_classes": len(unseen), "unseen_samples": sum(counts[c] for c in unseen),
+        "unseen_unique_components": len(unseen_components),
+        "covered_unique_components": len(unseen_components & train_components),
+        "component_type_coverage": len(unseen_components & train_components) / len(unseen_components) if unseen_components else "",
+        "unseen_slots_weighted": slots,
+        "covered_slots_weighted": slots - labels["component_unknown"],
+        "component_slot_coverage": (slots - labels["component_unknown"]) / slots if slots else "",
+        "position_novel_slots_weighted": labels["position_novel"],
+        "position_novel_rate": labels["position_novel"] / slots if slots else "",
+    }
+
+
 def scenario_rows(
     counts: Counter[str], classes: dict[str, dict[str, Any]], ratio: float
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -184,40 +222,11 @@ def scenario_rows(
     assignments: list[dict[str, Any]] = []
     for name, k, target in proposals:
         known, validation, unseen = frequency_split(counts, k)
-        train_components = {part for c in known for part in classes[c]["components"]}
-        train_positions = {
-            (part, position) for c in known
-            for part, position in zip(classes[c]["components"], classes[c]["slot_positions"])
-        }
-        unseen_components = {part for c in unseen for part in classes[c]["components"]}
-        labels: Counter[str] = Counter()
-        for c in unseen:
-            labels.update({
-                label: amount * counts[c]
-                for label, amount in Counter(classify_slot_positions(
-                    classes[c]["components"], classes[c]["slot_positions"],
-                    train_components, train_positions,
-                )).items()
-            })
-        slots = sum(labels.values())
         row: dict[str, Any] = {
             "scenario": name, "target_known_classes_all": target if target is not None else "",
             "target_train_samples": BASELINE_TRAIN_SAMPLES if target is None else "",
             "target_reached": (len(known) == target) if target is not None else "",
-            "known_classes_all": len(known), "known_classes_kanji": k,
-            "known_train_samples_all": train_sizes[k],
-            "known_train_samples_kanji": sum(counts[c] - held_out_count(counts[c], ratio) for c in known if is_kanji(c)),
-            "test_seen_samples": sum(held_out_count(counts[c], ratio) for c in known),
-            "validation_classes": len(validation), "validation_samples": sum(counts[c] for c in validation),
-            "unseen_classes": len(unseen), "unseen_samples": sum(counts[c] for c in unseen),
-            "unseen_unique_components": len(unseen_components),
-            "covered_unique_components": len(unseen_components & train_components),
-            "component_type_coverage": len(unseen_components & train_components) / len(unseen_components) if unseen_components else "",
-            "unseen_slots_weighted": slots,
-            "covered_slots_weighted": slots - labels["component_unknown"],
-            "component_slot_coverage": (slots - labels["component_unknown"]) / slots if slots else "",
-            "position_novel_slots_weighted": labels["position_novel"],
-            "position_novel_rate": labels["position_novel"] / slots if slots else "",
+            **partition_metrics(counts, classes, ratio, known, validation, unseen),
         }
         rows.append(row)
         for group, chars in (("known", known), ("validation", validation), ("unseen", unseen)):

@@ -64,6 +64,10 @@ The exact run arguments and metrics are recorded in `command.md` and the respect
 | 2026-12-21 Stage 2 region-bias 余白方式 (m4c ablation) | [two_stage_m4c_pad_ablation.yaml](../configs/two_stage_m4c_pad_ablation.yaml)、`outputs/261221_two_stage_m4c_pad_ablation/unseen_character/command.md` | 準備済み・未実行。入力は2026-10-18 median codebook、Stage 1はm3.6 ResNet checkpoint、Stage 2はResNet-18 layer3をアスペクト比保持・余白埋めで再学習。 |
 | 2026-12-22 Stage 1 ViT生成 (m5) | [two_stage_m5_vit_generator.yaml](../configs/two_stage_m5_vit_generator.yaml)、`outputs/261222_two_stage_m5_vit_generator/unseen_character/command.md` | 準備済み・未実行。2026-10-18 median codebook、ImageNet ViT-B/16からStage 1を学習し、Stage 2にはm4c余白方式のepoch 22 `best.pt`を再利用。 |
 
+### 2026-12-25 頻度順分割3案の調査
+
+[実行手順・日本語結果](split-redesign-survey-command.md)に設定・コマンド・分布を記録。文書除外なし、M3.6 GZSL設定と2026-10-18 median glyph codebookを使用し、未知3,000／4,999／10,002サンプルの3案を集計した。モデルの学習・評価・重みは使用していない。詳細生成物は `outputs/261225_split_scenarios_3/`。
+
 ### M4c入力画像の可視化（2026-12-22）
 
 `conda activate kuzushiji` 後、リポジトリrootで `python -m src.two_stage.visualize_input_samples` を実行。上記M4c設定の入力データ・median codebookから分割を再構成し、両実験の分割マニフェストと照合した。未知テストのIDSあり・深さ1以上からseed 42で100レコードを選び、全218スロットを引き延ばし・余白方式の両方で保存した。checkpointの読み込み、学習、評価は行っていない。

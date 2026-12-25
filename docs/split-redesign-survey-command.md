@@ -43,3 +43,49 @@ python -m src.two_stage.split_redesign_survey --config "configs\two_stage_m36_gz
 ```powershell
 python -m src.two_stage.split_redesign_survey --config "configs\two_stage_m36_gzsl.yaml" --joyo-json "outputs\261225_split_redesign_survey\inputs\joyo.json" --unihan-zip "outputs\261225_split_redesign_survey\inputs\Unihan-18.0.0.zip" --output-dir "outputs\261225_split_redesign_survey\exclude_100241706" --exclude-document "100241706"
 ```
+
+## [26/12/25] 未知サンプル数を目安とする3案
+
+M3.6 GZSL 設定の入力、IDS、median codebook、描画メタデータを使う。入力の上限は設けず、解決可能なクラスを対象とする。頻度降順・同率コードポイント昇順の漢字を上位から既知にし、残りをその順の奇数番から未知・検証へ交互に割り当てる。かな・記号は既知に置く。未知サンプル数がそれぞれ 3,000・5,000・10,000 に最も近い境界を全候補から選択し、同じ差なら既知漢字クラス数の多い境界を選ぶ。同じ頻度のクラスの途中で切ることがある。
+
+既知 test_seen の割合 0.1 と端数処理、漢字の定義、部品カバレッジ・位置新規性の重み付けは前節と同じ。深さは effective IDS の演算子の深さ、部品新規性は未知クラスの全て／一部／いずれの部品が既知かによる。各区分のクラス数とサンプル数を記録する。モデルの学習・評価・重みの読み込みは行わない。
+
+全データを使用した実行コマンド（出力先が既に存在する場合は上書きせず停止）:
+
+```powershell
+conda activate kuzushiji
+python -m src.two_stage.split_scenarios_3 --config "configs\two_stage_m36_gzsl.yaml" --output-dir "outputs\261225_split_scenarios_3"
+```
+
+除外文書指定の例。`100241706` は指定例であり推奨する除外対象ではない。複数文書を除外する場合は `--exclude-document` を繰り返す。
+
+```powershell
+conda activate kuzushiji
+python -m src.two_stage.split_scenarios_3 --config "configs\two_stage_m36_gzsl.yaml" --output-dir "outputs\261225_split_scenarios_3_exclude_100241706" --exclude-document "100241706"
+```
+
+`scenarios.csv` に境界・分割数・全部品指標と深さ・部品新規性の分布、`assignments.csv` にクラス単位の分割、`summary.md` に日本語要約を出力する。
+
+### 全データの実行結果
+
+文書除外なし、seed 42、既知 test_seen 0.1、IDS最大深さ 6。入力は `configs/two_stage_m36_gzsl.yaml` に指定されたデータ・IDS、`outputs/261018_cos_median_codebook/all_glyph_codes.pkl` と `outputs/261007_correct_dict/combined_render_metadata.json`。解決済み 4,323 クラス・1,085,779 サンプルを集計し、未解決5クラスを除外した。モデル重み・選択checkpoint・epochはなく、seen/unseen精度評価も実施していない。
+
+| 未知目標 | 既知クラス 全／漢字 | 学習サンプル 全／漢字 | 検証 クラス／サンプル | 未知 クラス／サンプル | 部品種類 | 部品スロット | 位置新規 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3,000 | 2,272 / 2,082 | 972,689 / 288,451 | 1,025 / 2,996 | 1,026 / 3,000 | 62.50% | 82.49% | 12.48% |
+| 5,000 | 1,920 / 1,730 | 969,044 / 284,806 | 1,201 / 4,994 | 1,202 / 4,999 | 56.90% | 81.89% | 13.98% |
+| 10,000 | 1,455 / 1,265 | 959,817 / 275,579 | 1,434 / 9,984 | 1,434 / 10,002 | 51.27% | 78.02% | 16.35% |
+
+| 未知目標 | depth0 クラス／画像 | depth1 クラス／画像 | depth2plus クラス／画像 |
+|---:|---:|---:|---:|
+| 3,000 | 18 / 66 | 966 / 2,807 | 42 / 127 |
+| 5,000 | 23 / 123 | 1,129 / 4,663 | 50 / 213 |
+| 10,000 | 26 / 249 | 1,353 / 9,359 | 55 / 394 |
+
+| 未知目標 | all_known クラス／画像 | partial_unseen クラス／画像 | all_unseen クラス／画像 |
+|---:|---:|---:|---:|
+| 3,000 | 652 / 1,940 | 358 / 1,010 | 16 / 50 |
+| 5,000 | 714 / 3,160 | 470 / 1,778 | 18 / 61 |
+| 10,000 | 755 / 5,587 | 652 / 4,235 | 27 / 180 |
+
+詳細は[要約](../outputs/261225_split_scenarios_3/summary.md)、[指標CSV](../outputs/261225_split_scenarios_3/scenarios.csv)、[クラス割当CSV](../outputs/261225_split_scenarios_3/assignments.csv)。これらは生成物であり Git 管理外。
