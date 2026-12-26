@@ -63,6 +63,7 @@ The exact run arguments and metrics are recorded in `command.md` and the respect
 | 2026-12-21 Stage 2 region-bias (m4c) | [two_stage_m4c_region_bias.yaml](../configs/two_stage_m4c_region_bias.yaml)、`outputs/261221_two_stage_m4c_region_bias/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 1はm3.6 ResNet checkpointを再利用し、Stage 2をResNet-18 layer3・スロット領域cropで再学習。 |
 | 2026-12-21 Stage 2 region-bias 余白方式 (m4c ablation) | [two_stage_m4c_pad_ablation.yaml](../configs/two_stage_m4c_pad_ablation.yaml)、`outputs/261221_two_stage_m4c_pad_ablation/unseen_character/command.md` | 準備済み・未実行。入力は2026-10-18 median codebook、Stage 1はm3.6 ResNet checkpoint、Stage 2はResNet-18 layer3をアスペクト比保持・余白埋めで再学習。 |
 | 2026-12-22 Stage 1 ViT生成 (m5) | [two_stage_m5_vit_generator.yaml](../configs/two_stage_m5_vit_generator.yaml)、`outputs/261222_two_stage_m5_vit_generator/unseen_character/command.md` | 準備済み・未実行。2026-10-18 median codebook、ImageNet ViT-B/16からStage 1を学習し、Stage 2にはm4c余白方式のepoch 22 `best.pt`を再利用。 |
+| 2026-12-25 頻度順・文書除外 2条件 | [コマンドと設定](new-split-training/command.md) | 準備済み・未実行。2文書除外、未知目標5,000、旧字体IDS、2026-10-18 median codebook。全画像ViTと余白方式を順次実行。 |
 
 ### 2026-12-25 頻度順分割3案の調査
 

@@ -28,6 +28,7 @@ AGENTS.md
 docs/*
 !docs/experiment-history.md
 !docs/split-redesign-survey-command.md
+!docs/new-split-training/
 !docs/experiment-results/
 docs/experiment-results/*
 !docs/experiment-results/261125-two-stage-m3-baseline.md

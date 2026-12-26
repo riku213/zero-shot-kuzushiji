@@ -64,7 +64,8 @@ def evaluation_strata(record: dict[str, Any], training_components: set[str]) -> 
     components = list(record["components"])
     known = [component in training_components for component in components]
     if depth == 0:
-        strata.add("depth0_kanji_seen" if record["char"] in training_components else "depth0_kanji_unseen")
+        terminal = components[0] if record.get("ids_exact_comparison") and components else record["char"]
+        strata.add("depth0_kanji_seen" if terminal in training_components else "depth0_kanji_unseen")
     elif depth == 1 or depth >= 2:
         depth_prefix = "depth1" if depth == 1 else "depth2plus"
         if known and all(known):
@@ -188,6 +189,7 @@ def evaluate_oracle(
     component_vocab: dict[str, int],
     image_size: int,
     device: torch.device,
+    compare_ids: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     component_names = [""] * len(component_vocab)
     for name, index in component_vocab.items():
@@ -204,7 +206,10 @@ def evaluate_oracle(
         reconstructed = reconstruct(skeleton, predicted, reverse_index)
         candidate = reconstructed.character
         character = batch["char"][0]
-        character_correct = character in candidate if isinstance(candidate, list) else candidate == character
+        character_correct = (
+            reconstructed.ids == batch["ids_full"][0] if compare_ids
+            else character in candidate if isinstance(candidate, list) else candidate == character
+        )
         rows.append(
             {
                 "char": character,
@@ -224,6 +229,7 @@ def evaluate_oracle(
                 "ids": reconstructed.ids,
                 "predicted_components": predicted,
                 "target_components": components,
+                **({"ids_exact_comparison": True} if compare_ids else {}),
             }
         )
     overall = _metric_pack(rows)
@@ -378,6 +384,7 @@ def evaluate_end_to_end(
     component_vocab: dict[str, int],
     image_size: int,
     device: torch.device,
+    compare_ids: bool = False,
 ) -> list[dict[str, Any]]:
     component_names = [""] * len(component_vocab)
     for name, index in component_vocab.items():
@@ -403,7 +410,10 @@ def evaluate_end_to_end(
                 "char": character,
                 "depth": int(batch["depth"][0]),
                 "has_ids": bool(batch.get("has_ids", [True])[0]),
-                "character_correct": character in candidate if isinstance(candidate, list) else candidate == character,
+                "character_correct": (
+                    reconstructed.ids == batch["ids_full"][0] if compare_ids
+                    else character in candidate if isinstance(candidate, list) else candidate == character
+                ),
                 "dictionary_hit": reconstructed.dictionary_hit,
                 "skeleton_correct": skeleton == target_skeleton,
                 "predicted_skeleton": skeleton,
@@ -411,6 +421,7 @@ def evaluate_end_to_end(
                 "target_components": [tokens[0] for tokens in batch["components"]],
                 "slot_positions": [tokens[0] for tokens in batch["slot_positions"]]
                 if batch.get("slot_positions") else ["ROOT:0"] * len(batch["components"]),
+                **({"ids_exact_comparison": True} if compare_ids else {}),
             }
         )
     return rows
@@ -870,6 +881,8 @@ def _flatten_labnote_metrics(metrics: dict[str, Any], split_name: str = "random"
         )
     for group, packed in metrics.get("recognition_paths", {}).items():
         for key, value in packed.items():
+            if not isinstance(value, (int, float)):
+                continue
             flat.append({
                 "key": f"{group}.kanji.e2e_paths.{key}",
                 "value": round(float(value), 2) if key.endswith("_share") else int(value),
@@ -1008,6 +1021,7 @@ def build_labnote_payload(
 def main() -> None:
     args = parse_args()
     config = load_config(args.config.resolve())
+    compare_ids = "frequency_document_split" in config["experiment"]
     set_seed(int(config["experiment"]["seed"]))
     splits, reverse_index, data_summary = prepare_data(config)
     output_dir = args.output_dir or Path(config["experiment"]["output_dir"])
@@ -1034,6 +1048,7 @@ def main() -> None:
         vocabularies["component_vocab"],
         int(config["data"]["image_size"]),
         device,
+        compare_ids=compare_ids,
     )
     stage1_path = args.stage1_checkpoint or output_dir / "stage1" / "best.pt"
     if not stage1_path.is_file():
@@ -1046,6 +1061,7 @@ def main() -> None:
         model, splits["test"], stage1_predictions, reverse_index,
         vocabularies["input_vocab"], vocabularies["component_vocab"],
         int(config["data"]["image_size"]), device,
+        compare_ids=compare_ids,
     )
     metrics["end_to_end"] = _e2e_metric_pack(e2e_rows)
     metrics["strata"] = _stratified_metrics(rows, e2e_rows, stage1_predictions, splits["train"])
@@ -1076,11 +1092,13 @@ def main() -> None:
 
     seen_rows: list[dict[str, Any]] = []
     seen_e2e_rows: list[dict[str, Any]] = []
+    seen_predictions: dict[str, list[str]] = {}
     if "test_seen" in splits:
         _, seen_rows = evaluate_oracle(
             model, splits["test_seen"], reverse_index,
             vocabularies["input_vocab"], vocabularies["component_vocab"],
             int(config["data"]["image_size"]), device,
+            compare_ids=compare_ids,
         )
         seen_stage1, seen_predictions = evaluate_stage1_checkpoint(
             stage1_path, splits["test_seen"], int(config["data"]["image_size"]), device,
@@ -1090,6 +1108,7 @@ def main() -> None:
             model, splits["test_seen"], seen_predictions, reverse_index,
             vocabularies["input_vocab"], vocabularies["component_vocab"],
             int(config["data"]["image_size"]), device,
+            compare_ids=compare_ids,
         )
         seen_kanji_rows = [row for row in seen_rows if row["has_ids"]]
         seen_e2e_by_path = {row["image_path"]: row for row in seen_e2e_rows}
@@ -1129,6 +1148,19 @@ def main() -> None:
         "unseen_character": _recognition_path_metrics(e2e_rows),
         **({"seen_character": _recognition_path_metrics(seen_e2e_rows)} if "test_seen" in splits else {}),
     }
+    if compare_ids:
+        from src.two_stage.new_split_evaluation import evaluate_frequency_documents, recognition_paths
+
+        if "test_seen" not in splits:
+            raise ValueError("Frequency-document evaluation requires the test_seen split.")
+        metrics["recognition_paths"] = {
+            "unseen_character": recognition_paths([row for row in e2e_rows if row["has_ids"]]),
+            "seen_character": recognition_paths([row for row in seen_e2e_rows if row["has_ids"]]),
+        }
+        metrics["frequency_document"] = evaluate_frequency_documents(
+            model, stage1_path, splits, reverse_index, vocabularies, config, device, data_summary,
+            rows, e2e_rows, stage1_predictions, seen_rows, seen_e2e_rows, seen_predictions, output_dir,
+        )
     experiment_id = args.experiment_id or config["tracking"].get("result_id") or f"two-stage-{date.today():%y%m%d}"
     yaml_path = args.output or config["tracking"].get("result_yaml")
     yaml_path = Path(yaml_path) if yaml_path else output_dir / f"result_{experiment_id}.yaml"

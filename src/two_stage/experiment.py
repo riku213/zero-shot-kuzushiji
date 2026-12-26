@@ -76,14 +76,19 @@ def prepare_data(config: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]
         max_samples_per_class=experiment_config.get("max_samples_per_class"),
         seed=int(experiment_config["seed"]),
     )
-    splits = split_records(
-        records,
-        float(experiment_config["train_ratio"]),
-        float(experiment_config["validation_ratio"]),
-        int(experiment_config["seed"]),
-        str(experiment_config.get("split", "random")),
-        float(experiment_config.get("seen_test_ratio", 0.1)),
-    )
+    if "frequency_document_split" in experiment_config:
+        from src.two_stage.new_split import prepare_new_split
+
+        splits, reverse_index, summary = prepare_new_split(config, records, summary)
+    else:
+        splits = split_records(
+            records,
+            float(experiment_config["train_ratio"]),
+            float(experiment_config["validation_ratio"]),
+            int(experiment_config["seed"]),
+            str(experiment_config.get("split", "random")),
+            float(experiment_config.get("seen_test_ratio", 0.1)),
+        )
     summary["split_samples"] = {key: len(value) for key, value in splits.items()}
     summary["split_classes"] = {key: len({record["char"] for record in value}) for key, value in splits.items()}
     return splits, reverse_index, summary
