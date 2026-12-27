@@ -137,6 +137,11 @@ def main() -> None:
         resolve_path(data_config["image_root"]),
     )
     all_records = [record for split_name, split in splits.items() if split_name != "test_seen" for record in split]
+    if adaptive:
+        from src.two_stage.kyujitai_adaptive import additional_single_components
+
+        additions = additional_single_components(all_records, leaf_set)
+        leaf_set = leaf_set | additions
     input_vocab, component_vocab = stage2_vocabularies(leaf_set, all_records)
     pad_id = input_vocab["<PAD>"]
     max_skeleton_length = max(
@@ -151,6 +156,9 @@ def main() -> None:
         }
         if missing:
             raise ValueError(f"Adaptive teacher components missing from Stage 2 vocabulary: {sorted(missing)}")
+        write_json(output_root / "stage2" / "additional_single_components.json", {
+            "components": sorted(additions),
+        })
     model = Stage2SlotFiller(
         input_vocabulary_size=len(input_vocab),
         component_vocabulary_size=len(component_vocab),

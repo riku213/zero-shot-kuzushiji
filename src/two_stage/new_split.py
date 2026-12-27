@@ -158,7 +158,7 @@ def prepare_new_split(
         if not resolved:
             raise ValueError(f"Could not resolve converted IDS for {character!r} ({target!r}).")
         if tree.symbol == "⿻" and _operator_depth(tree) == 1:
-            if character not in eligible:
+            if character not in eligible and not (adaptive and character in adaptive_targets):
                 raise ValueError(f"Overlay character is not an eligible leaf: {character!r}")
             overlay_rows.append({
                 "character": character, "codepoint": f"U+{ord(character):04X}",
@@ -176,8 +176,6 @@ def prepare_new_split(
             original = representatives[character]
             new_tree = parse_ids_expression(original["ids_full"])
             if new_tree.symbol == "⿻" and _operator_depth(new_tree) == 1:
-                if character not in eligible:
-                    raise ValueError(f"Overlay character is not an eligible leaf: {character!r}")
                 new_tree = IDSNode(character)
             new_skeleton, new_components = tree_to_skeleton_components(new_tree)
             new_patches[character] = {

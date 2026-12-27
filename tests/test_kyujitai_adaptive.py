@@ -17,9 +17,11 @@ from src.two_stage.evaluate import (
     build_class_components_rows, build_component_frequency_rows, evaluate_end_to_end, evaluate_oracle,
 )
 from src.two_stage.evaluate_kyujitai_adaptive import main as evaluate_main
+from src.two_stage.data.pipeline import expand_filled_marker_instances
 from src.two_stage.experiment import load_config
 from src.two_stage.kyujitai_adaptive import (
-    adaptive_stage1_epoch, adaptive_vocabulary, checkpoint_digest, choose_teacher, fixed_teacher_records,
+    adaptive_stage1_epoch, adaptive_vocabulary, additional_single_components, checkpoint_digest,
+    choose_teacher, fixed_teacher_records,
     train_adaptive_stage1,
 )
 from src.two_stage.pipeline.reconstruct import ReverseIDSIndex
@@ -81,6 +83,18 @@ class AdaptiveTests(unittest.TestCase):
         self.assertNotIn(json.dumps(["□"], ensure_ascii=False), vocab)
         with self.assertRaises(KeyError):
             fixed_teacher_records([record("missing")], {})
+
+    def test_additional_components_include_both_forms_only_for_target_classes(self) -> None:
+        item = record("a")
+        item["old_form"] = form("旧", ["□"], ["旧"], ["ROOT:0"], 0)
+        item["new_form"] = form("新", ["□"], ["新"], ["ROOT:0"], 0)
+        other = record("b")
+        other["is_old_form_target"] = False
+        other["new_form"] = form("他", ["□"], ["他"], ["ROOT:0"], 0)
+        self.assertEqual(additional_single_components([item, other], {"旧"}), {"新"})
+        item["new_form"]["components"] = ["新", "他"]
+        with self.assertRaisesRegex(ValueError, "Single-slot IDS"):
+            additional_single_components([item], set())
 
     def test_stage1_mode_switch_and_validation_rules(self) -> None:
         class Probe(nn.Module):
@@ -169,7 +183,12 @@ class AdaptiveTests(unittest.TestCase):
             for path in paths:
                 Image.new("RGB", (4, 4), "white").save(path)
             items = [record(str(path)) for path in paths]
-            splits = {"train": [items[0]], "validation": [items[1]], "test": [items[2]]}
+            for item in items:
+                item["new_form"] = form("明", ["□"], ["明"], ["ROOT:0"], 0)
+            unseen = record(str(root / "unseen.png"))
+            unseen["char"] = "仮"
+            unseen["new_form"] = form("仮", ["□"], ["仮"], ["ROOT:0"], 0)
+            splits = {"train": [items[0]], "validation": [items[1]], "test": [items[2], unseen]}
             config = load_config(Path("configs") / "two_stage_kyujitai_adaptive_vit.yaml")
             config["experiment"]["output_dir"] = str(output)
             config["data"].update({"image_size": 4, "num_workers": 0})
@@ -192,6 +211,15 @@ class AdaptiveTests(unittest.TestCase):
                 train_main()
             checkpoint = torch.load(output / "stage2" / "best.pt", map_location="cpu", weights_only=False)
             self.assertEqual(checkpoint["epoch"], 1)
+            component_vocab = checkpoint["vocabularies"]["component_vocab"]
+            self.assertTrue({"明", "仮", "木", "火"} <= set(component_vocab))
+            instances = expand_filled_marker_instances(
+                splits["train"][0], checkpoint["vocabularies"]["input_vocab"], component_vocab
+            )
+            self.assertEqual(len(instances), 1)
+            self.assertEqual(instances[0]["target_id"], component_vocab["明"])
+            additions = json.loads((output / "stage2" / "additional_single_components.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(additions["components"]), {"明", "仮"})
             counts = json.loads((output / "stage2" / "teacher_counts.json").read_text(encoding="utf-8"))
             self.assertEqual(counts["splits"]["train"]["new"], 1)
             self.assertEqual(counts["splits"]["validation"]["new"], 1)

@@ -4,6 +4,7 @@ import json
 import csv
 import hashlib
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from tqdm import tqdm
 
 from src.two_stage.experiment import loader, save_checkpoint, stage1_collate, write_json
 from src.two_stage.models.stage1_classifier import Stage1SkeletonClassifier
+from src.two_stage.pipeline.reconstruct import SLOT
 
 
 def variant_record(record: dict[str, Any], variant: str) -> dict[str, Any]:
@@ -103,6 +105,22 @@ def adaptive_vocabulary(records: list[dict[str, Any]]) -> tuple[dict[str, int], 
         {json.dumps(skeleton, ensure_ascii=False): index for index, skeleton in enumerate(skeletons)},
         {index: list(skeleton) for index, skeleton in enumerate(skeletons)},
     )
+
+
+def additional_single_components(records: Iterable[dict[str, Any]], eligible: set[str]) -> set[str]:
+    additions: set[str] = set()
+    for record in records:
+        if not record["is_old_form_target"]:
+            continue
+        for variant in ("old", "new"):
+            form = record[f"{variant}_form"]
+            if form["skeleton"] == [SLOT]:
+                if len(form["components"]) != 1:
+                    raise ValueError(f"Single-slot IDS must contain one component: {record['char']!r}")
+                component = form["components"][0]
+                if component not in eligible:
+                    additions.add(component)
+    return additions
 
 
 @torch.no_grad()

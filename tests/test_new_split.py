@@ -103,8 +103,10 @@ class NewSplitTests(unittest.TestCase):
             adaptive_records = copy.deepcopy(records)
             for record in adaptive_records:
                 if record["char"] == "四":
-                    record.update({"ids_full": "⿱木木", "skeleton": ["⿱", "□", "□"],
-                                   "components": ["木", "木"], "slot_positions": ["⿱:0", "⿱:1"], "depth": 1})
+                    record.update({"ids_full": "⿻木木", "skeleton": ["⿻", "□", "□"],
+                                   "components": ["木", "木"], "slot_positions": ["⿻:0", "⿻:1"], "depth": 1})
+            old_overlay_records = copy.deepcopy(adaptive_records)
+            legacy_overlay_records = copy.deepcopy(adaptive_records)
             adaptive_config = copy.deepcopy(config)
             adaptive_config["experiment"]["kyujitai_adaptive"] = True
             adaptive_config["experiment"]["output_dir"] = str(root / "adaptive")
@@ -116,6 +118,15 @@ class NewSplitTests(unittest.TestCase):
                  patch("src.two_stage.new_split.variant_reports", return_value=(variants, [])):
                 splits, reverse, summary = prepare_new_split(config, records, {})
                 _, adaptive_reverse, _ = prepare_new_split(adaptive_config, adaptive_records, {})
+                old_overlay_config = copy.deepcopy(adaptive_config)
+                old_overlay_config["experiment"]["output_dir"] = str(root / "old-overlay")
+                old_variants = [{**variants[0], "target": "古", "target_codepoint": "U+53E4"}]
+                with patch("src.two_stage.new_split.merge_ids_entries",
+                           return_value={**expressions, "古": "⿻木木"}), \
+                     patch("src.two_stage.new_split.variant_reports", return_value=(old_variants, [])):
+                    prepare_new_split(old_overlay_config, old_overlay_records, {})
+                    with self.assertRaisesRegex(ValueError, "Overlay character is not an eligible leaf"):
+                        prepare_new_split(config, legacy_overlay_records, {})
             by_char = {r["char"]: r for r in records}
             self.assertEqual((by_char["一"]["skeleton"], by_char["一"]["components"], by_char["一"]["depth"]),
                              (["□"], ["一"], 0))
@@ -131,8 +142,10 @@ class NewSplitTests(unittest.TestCase):
             adaptive_by_char = {r["char"]: r for r in adaptive_records}
             self.assertTrue(adaptive_by_char["四"]["is_old_form_target"])
             self.assertEqual(adaptive_by_char["四"]["old_form"]["ids_full"], "⿰木木")
-            self.assertEqual(adaptive_by_char["四"]["new_form"]["ids_full"], "⿱木木")
-            self.assertEqual(adaptive_reverse.lookup("⿱木木"), "四")
+            self.assertEqual(adaptive_by_char["四"]["new_form"]["ids_full"], "四")
+            self.assertEqual(adaptive_by_char["四"]["new_form"]["components"], ["四"])
+            self.assertEqual(adaptive_reverse.lookup("四"), "四")
+            self.assertEqual(next(r for r in old_overlay_records if r["char"] == "四")["old_form"]["ids_full"], "四")
 
     def test_exact_ids_metric_and_disjoint_recognition_paths(self) -> None:
         record = {"image": torch.zeros(3, 2, 2), "char": "四", "depth": 1, "has_ids": True,
