@@ -97,6 +97,40 @@ def main() -> None:
         raise ValueError("Stage 2 requires non-empty train and validation splits.")
     data_config = config["data"]
     stage_config = config["stage2"]
+    adaptive = bool(config["experiment"].get("kyujitai_adaptive", False))
+    device = torch.device(args.device)
+    if adaptive:
+        from src.two_stage.evaluate import load_stage1_checkpoint
+        from src.two_stage.kyujitai_adaptive import checkpoint_digest, fixed_teacher_records, predict_skeletons
+
+        stage1_path = output_root / "stage1" / "best.pt"
+        if not stage1_path.is_file():
+            raise FileNotFoundError(f"Stage 1 checkpoint not found: {stage1_path}")
+        stage1_model, stage1_vocab = load_stage1_checkpoint(
+            stage1_path, int(data_config["image_size"]), device
+        )
+        counts = {}
+        for split_name in ("train", "validation"):
+            predictions = predict_skeletons(
+                stage1_model, stage1_vocab["id_to_skeleton"], splits[split_name],
+                int(data_config["image_size"]), int(config["stage1"]["batch_size"]),
+                int(data_config["num_workers"]), device,
+            )
+            splits[split_name], counts[split_name] = fixed_teacher_records(splits[split_name], predictions)
+        del stage1_model
+        import csv
+
+        audit_path = output_root / "stage2" / "teacher_assignments.csv"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with audit_path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["split", "image_path", "teacher_choice"])
+            writer.writeheader()
+            for split_name in ("train", "validation"):
+                writer.writerows({"split": split_name, "image_path": record["image_path"],
+                                  "teacher_choice": record["teacher_choice"]} for record in splits[split_name])
+        write_json(output_root / "stage2" / "teacher_counts.json", {
+            "stage1_checkpoint_sha256": checkpoint_digest(stage1_path), "splits": counts,
+        })
     leaf_set = load_eligible_leaves(
         resolve_path(data_config["radical_codes"]),
         resolve_path(data_config["render_metadata"]),
@@ -105,8 +139,18 @@ def main() -> None:
     all_records = [record for split_name, split in splits.items() if split_name != "test_seen" for record in split]
     input_vocab, component_vocab = stage2_vocabularies(leaf_set, all_records)
     pad_id = input_vocab["<PAD>"]
-    max_skeleton_length = max(len(record["skeleton"]) for record in all_records)
-    device = torch.device(args.device)
+    max_skeleton_length = max(
+        len(form["skeleton"])
+        for record in all_records
+        for form in ((record["old_form"], record["new_form"]) if adaptive else (record,))
+    )
+    if adaptive:
+        missing = {
+            part for record in all_records for form in (record["old_form"], record["new_form"])
+            for part in form["components"] if part not in component_vocab
+        }
+        if missing:
+            raise ValueError(f"Adaptive teacher components missing from Stage 2 vocabulary: {sorted(missing)}")
     model = Stage2SlotFiller(
         input_vocabulary_size=len(input_vocab),
         component_vocabulary_size=len(component_vocab),
@@ -193,8 +237,9 @@ def main() -> None:
             }
             run.log(metrics, step=epoch)
             print(metrics)
-            if validation_focused_accuracy > best_accuracy + min_delta:
-                best_accuracy = validation_focused_accuracy
+            selection_accuracy = validation_accuracy if adaptive else validation_focused_accuracy
+            if selection_accuracy > best_accuracy + min_delta:
+                best_accuracy = selection_accuracy
                 best_loss = validation_loss
                 best_epoch = epoch
                 epochs_without_improvement = 0
@@ -211,7 +256,8 @@ def main() -> None:
         run.log(
             {
                 "stage2/best_validation_loss": best_loss,
-                "stage2/best_validation_kanji_depth1plus_slot_accuracy": best_accuracy,
+                ("stage2/best_validation_slot_accuracy" if adaptive
+                 else "stage2/best_validation_kanji_depth1plus_slot_accuracy"): best_accuracy,
                 "stage2/best_epoch": best_epoch,
                 "stage2/stopped_epoch": epoch,
             }

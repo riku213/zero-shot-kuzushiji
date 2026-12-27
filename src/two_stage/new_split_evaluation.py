@@ -11,6 +11,7 @@ from src.two_stage.evaluate import (
     _e2e_metric_pack,
     _metric_pack,
     _position_metrics,
+    _stage1_matches,
     _stratified_metrics,
     build_class_components_rows,
     build_per_class_accuracy_rows,
@@ -78,7 +79,7 @@ def _group_metrics(
             {
                 **_metric_pack(selected), **_e2e_metric_pack(selected_e2e),
                 "stage1.skeleton_accuracy": 100 * sum(
-                    predictions[row["image_path"]] == row["skeleton"] for row in selected
+                    _stage1_matches(row, predictions) for row in selected
                 ) / len(selected),
             }
             if selected else {"samples": 0, "classes": 0, "stage1.skeleton_accuracy": None,
@@ -88,7 +89,7 @@ def _group_metrics(
     return {
         **_metric_pack(rows), **_e2e_metric_pack(e2e),
         "stage1.skeleton_accuracy": 100 * sum(
-            predictions[row["image_path"]] == row["skeleton"] for row in rows
+            _stage1_matches(row, predictions) for row in rows
         ) / len(rows),
         "recognition_paths": recognition_paths(e2e),
         "component_novelty": novelty_metrics,

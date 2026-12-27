@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import copy
 import sys
 import tempfile
 import unittest
@@ -99,6 +100,14 @@ class NewSplitTests(unittest.TestCase):
                            "四": "⿱木木", "五": "⿰木木"}
             variants = [{"source": "四", "target": "五", "source_codepoint": "U+56DB",
                          "target_codepoint": "U+4E94", "sources": "joyo_kangxi", "simulation_status": "applied_ids"}]
+            adaptive_records = copy.deepcopy(records)
+            for record in adaptive_records:
+                if record["char"] == "四":
+                    record.update({"ids_full": "⿱木木", "skeleton": ["⿱", "□", "□"],
+                                   "components": ["木", "木"], "slot_positions": ["⿱:0", "⿱:1"], "depth": 1})
+            adaptive_config = copy.deepcopy(config)
+            adaptive_config["experiment"]["kyujitai_adaptive"] = True
+            adaptive_config["experiment"]["output_dir"] = str(root / "adaptive")
             with patch("src.two_stage.new_split.read_ids_entries", return_value=[]), \
                  patch("src.two_stage.new_split.merge_ids_entries", return_value=expressions), \
                  patch("src.two_stage.new_split.load_eligible_leaves", return_value={"木", "一", "あ"}), \
@@ -106,6 +115,7 @@ class NewSplitTests(unittest.TestCase):
                  patch("src.two_stage.new_split.validate_variant_inputs"), \
                  patch("src.two_stage.new_split.variant_reports", return_value=(variants, [])):
                 splits, reverse, summary = prepare_new_split(config, records, {})
+                _, adaptive_reverse, _ = prepare_new_split(adaptive_config, adaptive_records, {})
             by_char = {r["char"]: r for r in records}
             self.assertEqual((by_char["一"]["skeleton"], by_char["一"]["components"], by_char["一"]["depth"]),
                              (["□"], ["一"], 0))
@@ -118,6 +128,11 @@ class NewSplitTests(unittest.TestCase):
             self.assertEqual(summary["new_split"]["overlay_classes"], 1)
             self.assertEqual(len(splits["document_b"]), 2)
             self.assertEqual({r["image_path"] for r in splits["train"]} & {r["image_path"] for r in splits["document_b"]}, set())
+            adaptive_by_char = {r["char"]: r for r in adaptive_records}
+            self.assertTrue(adaptive_by_char["四"]["is_old_form_target"])
+            self.assertEqual(adaptive_by_char["四"]["old_form"]["ids_full"], "⿰木木")
+            self.assertEqual(adaptive_by_char["四"]["new_form"]["ids_full"], "⿱木木")
+            self.assertEqual(adaptive_reverse.lookup("⿱木木"), "四")
 
     def test_exact_ids_metric_and_disjoint_recognition_paths(self) -> None:
         record = {"image": torch.zeros(3, 2, 2), "char": "四", "depth": 1, "has_ids": True,
@@ -174,6 +189,21 @@ class NewSplitTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     main()
             self.assertEqual(run.call_count, 1)
+            for setting in configs.values():
+                setting["experiment"]["kyujitai_adaptive"] = True
+            with patch.object(sys, "argv", args), \
+                 patch("src.two_stage.run_frequency_document_pair.load_config", side_effect=lambda path: configs[path]), \
+                 patch("src.two_stage.run_frequency_document_pair.subprocess.run") as run:
+                main()
+            self.assertEqual([call.args[0][2] for call in run.call_args_list][2::3],
+                             ["src.two_stage.evaluate_kyujitai_adaptive"] * 2)
+            (root / "out-b").mkdir()
+            with patch.object(sys, "argv", args), \
+                 patch("src.two_stage.run_frequency_document_pair.load_config", side_effect=lambda path: configs[path]), \
+                 patch("src.two_stage.run_frequency_document_pair.subprocess.run") as run:
+                with self.assertRaises(FileExistsError):
+                    main()
+                run.assert_not_called()
 
     def test_document_groups_are_disjoint_and_include_validation_classes_in_unseen(self) -> None:
         def oracle(char: str) -> dict:

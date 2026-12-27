@@ -110,7 +110,7 @@ def parse_args() -> argparse.Namespace:
 def _metric_pack(rows: list[dict[str, Any]]) -> dict[str, float | int]:
     slots = sum(row["slot_count"] for row in rows)
     count = len(rows)
-    return {
+    result = {
         "samples": count,
         "classes": len({row["char"] for row in rows}),
         "stage2.slot_accuracy": 100.0 * sum(row["correct_slots"] for row in rows) / max(1, slots),
@@ -118,16 +118,26 @@ def _metric_pack(rows: list[dict[str, Any]]) -> dict[str, float | int]:
         "char.accuracy_oracle": 100.0 * sum(row["character_correct"] for row in rows) / max(1, count),
         "dict.hit_rate": 100.0 * sum(row["dictionary_hit"] for row in rows) / max(1, count),
     }
+    if rows and "old_character_correct" in rows[0]:
+        result["char.accuracy_oracle_old_only"] = (
+            100.0 * sum(row["old_character_correct"] for row in rows) / count
+        )
+    return result
 
 
 def _e2e_metric_pack(rows: list[dict[str, Any]]) -> dict[str, float | int]:
     count = len(rows)
-    return {
+    result = {
         "samples": count,
         "classes": len({row["char"] for row in rows}),
         "char.accuracy_e2e": 100.0 * sum(row["character_correct"] for row in rows) / max(1, count),
         "dict.hit_rate_e2e": 100.0 * sum(row["dictionary_hit"] for row in rows) / max(1, count),
     }
+    if rows and "old_character_correct" in rows[0]:
+        result["char.accuracy_e2e_old_only"] = (
+            100.0 * sum(row["old_character_correct"] for row in rows) / count
+        )
+    return result
 
 
 def _recognition_path_metrics(rows: list[dict[str, Any]]) -> dict[str, float | int]:
@@ -153,6 +163,9 @@ def _predict_components(
     input_vocab: dict[str, int],
     component_names: list[str],
     device: torch.device,
+    targets: list[str] | None = None,
+    confidence: list[dict[str, Any]] | None = None,
+    target_vocab: dict[str, int] | None = None,
 ) -> list[str]:
     state = list(skeleton)
     slot_positions = [index for index, token in enumerate(state) if token == SLOT]
@@ -176,6 +189,23 @@ def _predict_components(
             logits = model(model_image, state_ids)
         component_id = int(logits[0, position].argmax(dim=-1))
         predictions.append(component_names[component_id])
+        if confidence is not None:
+            if targets is None or len(targets) != len(slot_positions):
+                raise ValueError("Confidence recording requires one target per skeleton slot.")
+            if target_vocab is None or targets[slot_index] not in target_vocab:
+                raise ValueError(f"Target component absent from vocabulary: {targets[slot_index]!r}")
+            target_id = target_vocab[targets[slot_index]]
+            scores = logits[0, position]
+            probabilities = scores.softmax(dim=-1)
+            confidence.append({
+                "slot_index": slot_index,
+                "predicted_component": component_names[component_id],
+                "predicted_probability": float(probabilities[component_id]),
+                "target_component": targets[slot_index],
+                "target_probability": float(probabilities[target_id]),
+                "target_rank": 1 + int((scores > scores[target_id]).sum()),
+                "correct": component_id == target_id,
+            })
         state[position] = "<FILLED>"
     return predictions
 
@@ -190,6 +220,8 @@ def evaluate_oracle(
     image_size: int,
     device: torch.device,
     compare_ids: bool = False,
+    adaptive: bool = False,
+    confidence_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     component_names = [""] * len(component_vocab)
     for name, index in component_vocab.items():
@@ -197,11 +229,14 @@ def evaluate_oracle(
     loader = DataLoader(ImageRecordDataset(records, image_size), batch_size=1, shuffle=False)
     rows: list[dict[str, Any]] = []
     model.eval()
-    for batch in tqdm(loader, desc="oracle evaluation", leave=False):
+    for record, batch in zip(records, tqdm(loader, desc="oracle evaluation", leave=False)):
         skeleton = [tokens[0] for tokens in batch["skeleton"]]
         components = [tokens[0] for tokens in batch["components"]]
+        slot_confidence: list[dict[str, Any]] | None = [] if confidence_rows is not None else None
         predicted = _predict_components(
-            model, batch["image"][0], skeleton, input_vocab, component_names, device
+            model, batch["image"][0], skeleton, input_vocab, component_names, device,
+            targets=components if slot_confidence is not None else None, confidence=slot_confidence,
+            target_vocab=component_vocab,
         )
         reconstructed = reconstruct(skeleton, predicted, reverse_index)
         candidate = reconstructed.character
@@ -210,6 +245,16 @@ def evaluate_oracle(
             reconstructed.ids == batch["ids_full"][0] if compare_ids
             else character in candidate if isinstance(candidate, list) else candidate == character
         )
+        old_correct = reconstructed.ids == record["old_form"]["ids_full"] if adaptive else False
+        if adaptive:
+            character_correct = old_correct or reconstructed.ids == record["new_form"]["ids_full"]
+        if confidence_rows is not None and slot_confidence is not None:
+            for slot in slot_confidence:
+                confidence_rows.append({
+                    "image_path": record["image_path"], "character": character,
+                    "teacher_choice": record["teacher_choice"],
+                    "slot_position": record["slot_positions"][slot["slot_index"]], **slot,
+                })
         rows.append(
             {
                 "char": character,
@@ -229,6 +274,9 @@ def evaluate_oracle(
                 "ids": reconstructed.ids,
                 "predicted_components": predicted,
                 "target_components": components,
+                **({"old_character_correct": old_correct, "teacher_choice": record["teacher_choice"],
+                    "teacher_variant": record["teacher_variant"]}
+                   if adaptive else {}),
                 **({"ids_exact_comparison": True} if compare_ids else {}),
             }
         )
@@ -273,11 +321,10 @@ def load_stage2_checkpoint(path: Path, device: torch.device):
     return model.to(device).eval(), vocabularies
 
 
-@torch.no_grad()
-def evaluate_stage1_checkpoint(
-    path: Path, records: list[dict[str, Any]], image_size: int, device: torch.device,
+def load_stage1_checkpoint(
+    path: Path, image_size: int, device: torch.device,
     stage2_max_skeleton_length: int | None = None,
-) -> tuple[dict[str, Any], dict[str, list[str]]]:
+) -> tuple[Any, dict[str, Any]]:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     vocabularies = checkpoint["vocabularies"]
     model_config = checkpoint["model_config"]
@@ -303,6 +350,16 @@ def evaluate_stage1_checkpoint(
     )).to(device)
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
+    return model, vocabularies
+
+
+@torch.no_grad()
+def evaluate_stage1_checkpoint(
+    path: Path, records: list[dict[str, Any]], image_size: int, device: torch.device,
+    stage2_max_skeleton_length: int | None = None,
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    model, vocabularies = load_stage1_checkpoint(path, image_size, device, stage2_max_skeleton_length)
+    generator = hasattr(model, "generate")
     id_to_skeleton = vocabularies["id_to_skeleton"]
     skeleton_to_id = vocabularies["skeleton_to_id"]
     counts = {bucket: {"correct": 0, "total": 0} for bucket in DEPTH_BUCKETS}
@@ -385,6 +442,7 @@ def evaluate_end_to_end(
     image_size: int,
     device: torch.device,
     compare_ids: bool = False,
+    adaptive: bool = False,
 ) -> list[dict[str, Any]]:
     component_names = [""] * len(component_vocab)
     for name, index in component_vocab.items():
@@ -392,7 +450,7 @@ def evaluate_end_to_end(
     loader = DataLoader(ImageRecordDataset(records, image_size), batch_size=1, shuffle=False)
     rows: list[dict[str, Any]] = []
     model.eval()
-    for batch in tqdm(loader, desc="end-to-end evaluation", leave=False):
+    for record, batch in zip(records, tqdm(loader, desc="end-to-end evaluation", leave=False)):
         image_path = batch["image_path"][0]
         if image_path not in stage1_predictions:
             raise KeyError(f"Stage 1 did not predict a skeleton for {image_path}.")
@@ -404,16 +462,21 @@ def evaluate_end_to_end(
         reconstructed = reconstruct(skeleton, predicted_components, reverse_index)
         character = batch["char"][0]
         candidate = reconstructed.character
+        old_correct = reconstructed.ids == record["old_form"]["ids_full"] if adaptive else False
+        character_correct = (
+            reconstructed.ids == batch["ids_full"][0] if compare_ids
+            else character in candidate if isinstance(candidate, list) else candidate == character
+        )
+        if adaptive:
+            character_correct = old_correct or reconstructed.ids == record["new_form"]["ids_full"]
         rows.append(
             {
                 "image_path": image_path,
                 "char": character,
                 "depth": int(batch["depth"][0]),
                 "has_ids": bool(batch.get("has_ids", [True])[0]),
-                "character_correct": (
-                    reconstructed.ids == batch["ids_full"][0] if compare_ids
-                    else character in candidate if isinstance(candidate, list) else candidate == character
-                ),
+                "character_correct": character_correct,
+                **({"old_character_correct": old_correct} if adaptive else {}),
                 "dictionary_hit": reconstructed.dictionary_hit,
                 "skeleton_correct": skeleton == target_skeleton,
                 "predicted_skeleton": skeleton,
@@ -451,13 +514,23 @@ def _stratified_metrics(
         packed = _metric_pack(rows)
         paths = [row["image_path"] for row in rows]
         packed["stage1.skeleton_accuracy"] = 100.0 * sum(
-            stage1_predictions.get(path) == oracle_by_path[path]["skeleton"] for path in paths
+            _stage1_matches(oracle_by_path[path], stage1_predictions) for path in paths
         ) / max(1, len(paths))
         e2e = [e2e_by_path[path] for path in paths if path in e2e_by_path]
         packed["char.accuracy_e2e"] = 100.0 * sum(row["character_correct"] for row in e2e) / max(1, len(e2e))
         packed["dict.hit_rate_e2e"] = 100.0 * sum(row["dictionary_hit"] for row in e2e) / max(1, len(e2e))
+        if e2e and "old_character_correct" in e2e[0]:
+            packed["char.accuracy_e2e_old_only"] = (
+                100.0 * sum(row["old_character_correct"] for row in e2e) / len(e2e)
+            )
         result[name] = packed
     return result
+
+
+def _stage1_matches(row: dict[str, Any], predictions: dict[str, list[str]]) -> bool:
+    if "stage1_correct" in row:
+        return bool(row["stage1_correct"])
+    return predictions.get(row["image_path"]) == row["skeleton"]
 
 
 def _position_metrics(
@@ -506,7 +579,9 @@ def _position_metrics(
             prefix = "depth1" if depth == 1 else "depth2plus"
             novel = "position_novel" in labels
             character_groups[f"{prefix}_pos_{'novel' if novel else 'known'}"].append(
-                {**row, "e2e_correct": bool(e2e and e2e["character_correct"])}
+                {**row, "e2e_correct": bool(e2e and e2e["character_correct"]),
+                 **({"e2e_old_correct": bool(e2e and e2e["old_character_correct"])}
+                    if "old_character_correct" in row else {})}
             )
 
     slots = {
@@ -528,6 +603,14 @@ def _position_metrics(
         }
         for group, rows in character_groups.items()
     }
+    for group, rows in character_groups.items():
+        if rows and "old_character_correct" in rows[0]:
+            characters[group]["char.accuracy_oracle_old_only"] = (
+                100.0 * sum(row["old_character_correct"] for row in rows) / len(rows)
+            )
+            characters[group]["char.accuracy_e2e_old_only"] = (
+                100.0 * sum(row["e2e_old_correct"] for row in rows) / len(rows)
+            )
     return {"slots": slots, "characters": characters}
 
 
@@ -585,7 +668,7 @@ def build_per_class_accuracy_rows(
         slot_count = sum(row["slot_count"] for row in rows)
         correct_slots = sum(row["correct_slots"] for row in rows)
         stage1_correct = sum(
-            stage1_predictions.get(row["image_path"]) == row["skeleton"] for row in rows
+            _stage1_matches(row, stage1_predictions) for row in rows
         )
         e2e_correct = sum(
             e2e_by_path.get(row["image_path"], {}).get("character_correct", False)
@@ -640,13 +723,13 @@ def build_class_components_rows(
             record["components"], record.get("slot_positions", ["ROOT:0"] * len(record["components"]))
         )
     }
-    by_character: dict[str, list[dict[str, Any]]] = {}
+    by_character: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in oracle_rows:
         if row.get("has_ids", False):
-            by_character.setdefault(row["char"], []).append(row)
+            by_character.setdefault((row["char"], row.get("teacher_variant", "")), []).append(row)
 
     component_rows: list[dict[str, Any]] = []
-    for character, rows in sorted(by_character.items(), key=lambda item: ord(item[0])):
+    for (character, variant), rows in sorted(by_character.items(), key=lambda item: (ord(item[0][0]), item[0][1])):
         first = rows[0]
         components = first["components"]
         slot_positions = first.get("slot_positions", ["ROOT:0"] * len(components))
@@ -676,6 +759,7 @@ def build_class_components_rows(
                     "frequency_band": component_frequency_band(train_sample_count),
                     "position_label": position_label,
                     "slot_accuracy": 100.0 * correct / max(1, len(rows)),
+                    **({"teacher_variant": variant} if variant else {}),
                 }
             )
     return component_rows
@@ -712,7 +796,7 @@ def build_component_frequency_rows(
             "unseen_test_class_count": len(test_classes),
         }
         for component, test_classes in sorted(
-            test_classes_by_component.items(), key=lambda item: ord(item[0])
+            test_classes_by_component.items(), key=lambda item: (ord(item[0][0]), item[0])
         )
     ]
 

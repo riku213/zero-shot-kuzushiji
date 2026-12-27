@@ -145,6 +145,9 @@ def prepare_new_split(
     reverse_subtrees = _reverse_subtree_index(parsed_ids, eligible)
     trees: dict[str, IDSNode] = {}
     patches: dict[str, dict[str, Any]] = {}
+    adaptive = bool(experiment.get("kyujitai_adaptive", False))
+    adaptive_targets = {row["source"] for row in applied if row["simulation_status"] == "applied_ids"}
+    new_patches: dict[str, dict[str, Any]] = {}
     overlay_rows = []
     for character in sorted(representatives, key=ord):
         target = mapping.get(character, character)
@@ -169,6 +172,19 @@ def prepare_new_split(
             "slot_positions": tree_to_slot_positions(tree), "depth": _operator_depth(tree),
             "has_ids": is_kanji(character),
         }
+        if adaptive and character in adaptive_targets:
+            original = representatives[character]
+            new_tree = parse_ids_expression(original["ids_full"])
+            if new_tree.symbol == "⿻" and _operator_depth(new_tree) == 1:
+                if character not in eligible:
+                    raise ValueError(f"Overlay character is not an eligible leaf: {character!r}")
+                new_tree = IDSNode(character)
+            new_skeleton, new_components = tree_to_skeleton_components(new_tree)
+            new_patches[character] = {
+                "ids_full": ids_to_polish(new_tree), "skeleton": new_skeleton,
+                "components": new_components, "slot_positions": tree_to_slot_positions(new_tree),
+                "depth": _operator_depth(new_tree), "has_ids": is_kanji(character),
+            }
     mapping_rows = [{
         "source": row["source"], "source_codepoint": row["source_codepoint"],
         "target": row["target"], "target_codepoint": row["target_codepoint"],
@@ -189,6 +205,10 @@ def prepare_new_split(
             })
     for record in records:
         record.update(patches[record["char"]])
+        if adaptive:
+            record["old_form"] = patches[record["char"]]
+            record["new_form"] = new_patches.get(record["char"], patches[record["char"]])
+            record["is_old_form_target"] = record["char"] in adaptive_targets
     by_character: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for doc, doc_records in by_document.items():
         if doc not in excluded:
@@ -220,4 +240,12 @@ def prepare_new_split(
         "overlay_classes": len(overlay_rows), "overlay_samples_all_documents": sum(r["samples_all_documents"] for r in overlay_rows),
         "cross_split_old_form_collisions": len(collision_rows), "document_unique_characters": unique_by_document,
     }
-    return splits, ReverseIDSIndex.from_class_trees(trees), summary
+    if adaptive:
+        candidates: dict[str, list[str]] = defaultdict(list)
+        for character, patch in patches.items():
+            candidates[patch["ids_full"]].append(character)
+            candidates[new_patches.get(character, patch)["ids_full"]].append(character)
+        reverse_index = ReverseIDSIndex(candidates)
+    else:
+        reverse_index = ReverseIDSIndex.from_class_trees(trees)
+    return splits, reverse_index, summary

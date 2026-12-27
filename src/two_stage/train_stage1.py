@@ -170,6 +170,18 @@ def main() -> None:
     )
     if not splits["train"] or not splits["validation"]:
         raise ValueError("Stage 1 requires non-empty train and validation splits.")
+    if config["experiment"].get("kyujitai_adaptive", False):
+        from src.two_stage.kyujitai_adaptive import train_adaptive_stage1
+
+        adaptive_output = output_dir / "stage1"
+        adaptive_output.mkdir(parents=True, exist_ok=True)
+        run = start_wandb(config, "stage1-kyujitai-adaptive")
+        try:
+            train_adaptive_stage1(config, splits, torch.device(args.device), adaptive_output, run)
+            write_json(adaptive_output / "summary.json", {"git": git_metadata(), "data": summary})
+        finally:
+            run.finish()
+        return
     skeleton_to_id, id_to_skeleton = skeleton_vocabulary(splits["train"])
     stage_config = config["stage1"]
     data_config = config["data"]

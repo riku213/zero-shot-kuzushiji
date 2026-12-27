@@ -163,6 +163,7 @@ def stage1_collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "image": torch.stack([item["image"] for item in batch]),
         "skeleton": [item["skeleton"] for item in batch],
         "char": [item["char"] for item in batch],
+        "image_path": [item["image_path"] for item in batch],
         "has_ids": [item.get("has_ids", True) for item in batch],
         "depth": [int(item.get("depth", 0)) for item in batch],
     }
