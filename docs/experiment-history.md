@@ -65,6 +65,7 @@ The exact run arguments and metrics are recorded in `command.md` and the respect
 | 2026-12-22 Stage 1 ViT生成 (m5) | [two_stage_m5_vit_generator.yaml](../configs/two_stage_m5_vit_generator.yaml)、`outputs/261222_two_stage_m5_vit_generator/unseen_character/command.md` | 準備済み・未実行。2026-10-18 median codebook、ImageNet ViT-B/16からStage 1を学習し、Stage 2にはm4c余白方式のepoch 22 `best.pt`を再利用。 |
 | 2026-12-25 頻度順・文書除外 2条件 | [コマンドと設定](new-split-training/command.md) | 準備済み・未実行。2文書除外、未知目標5,000、旧字体IDS、2026-10-18 median codebook。全画像ViTと余白方式を順次実行。 |
 | 2026-12-27 旧字体適応学習 2条件 | [コマンドと設定](kyujitai-adaptive/command.md) | 準備のみ。F1/F2と同じ分割・入力・median codebook、ImageNet事前学習重みから両Stageを独立に学習。既存F1/F2 checkpointは使用しない。結果は未取得。 |
+| 2026-12-29 既知評価・ViT化条件 | [コマンドと設定](known-vit-conditions/command.md) | 準備のみ。F1/F2の両Stage checkpointを既知評価に使用。ViT化A/BはF2の片Stageを再利用し、CはA/Bを組み合わせる。結果は未取得。 |
 
 ### 2026-12-25 頻度順分割3案の調査
 

@@ -116,8 +116,6 @@ class Stage2SlotFiller(nn.Module):
             raise ValueError("Stage 2 requires a non-empty leaf-set output vocabulary.")
         if input_bias not in {"none", "region"}:
             raise ValueError("Stage 2 input_bias must be 'none' or 'region'.")
-        if input_bias == "region" and encoder != "resnet18":
-            raise ValueError("Stage 2 input_bias='region' currently requires encoder='resnet18'.")
         if not math.isfinite(input_bias_margin) or input_bias_margin < 0:
             raise ValueError("input_bias_margin must be finite and non-negative.")
         if input_bias_resize not in {"stretch", "pad"}:

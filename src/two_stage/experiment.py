@@ -42,8 +42,6 @@ def load_config(path: Path) -> dict[str, Any]:
     input_bias = config.get("stage2", {}).get("input_bias", "none")
     if input_bias not in {"none", "region"}:
         raise ValueError("stage2.input_bias must be 'none' or 'region'.")
-    if input_bias == "region" and config.get("stage2", {}).get("encoder") != "resnet18":
-        raise ValueError("stage2.input_bias='region' currently requires stage2.encoder=resnet18.")
     if config.get("stage2", {}).get("input_bias_resize", "stretch") not in {"stretch", "pad"}:
         raise ValueError("stage2.input_bias_resize must be 'stretch' or 'pad'.")
     return config
@@ -91,6 +89,13 @@ def prepare_data(config: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]
         )
     summary["split_samples"] = {key: len(value) for key, value in splits.items()}
     summary["split_classes"] = {key: len({record["char"] for record in value}) for key, value in splits.items()}
+    if "reference_split_dir" in experiment_config:
+        from src.two_stage.reference_split import verify_reference_split
+
+        summary["reference_split_verification"] = verify_reference_split(
+            splits, summary, config, resolve_path(experiment_config["reference_split_dir"]),
+            resolve_path(experiment_config["split_fingerprint_file"]),
+        )
     return splits, reverse_index, summary
 
 
