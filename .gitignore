@@ -31,6 +31,7 @@ docs/*
 !docs/new-split-training/
 !docs/kyujitai-adaptive/
 !docs/known-vit-conditions/
+!docs/f2f-g1-g1a/
 !docs/experiment-results/
 docs/experiment-results/*
 !docs/experiment-results/261125-two-stage-m3-baseline.md

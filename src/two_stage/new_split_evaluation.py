@@ -115,10 +115,12 @@ def _summarize(
 def _write_class_reports(
     directory: Path, rows: list[dict[str, Any]], e2e: list[dict[str, Any]],
     predictions: dict[str, list[str]], training: list[dict[str, Any]],
+    include_non_kanji: bool = False,
 ) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    write_csv(directory / "per_class_accuracy.csv", PER_CLASS_ACCURACY_FIELDS,
-              build_per_class_accuracy_rows(rows, e2e, predictions, training))
+    fields = [*PER_CLASS_ACCURACY_FIELDS, *(["train_samples_after_holdout"] if include_non_kanji else [])]
+    write_csv(directory / "per_class_accuracy.csv", fields,
+              build_per_class_accuracy_rows(rows, e2e, predictions, training, include_non_kanji))
     write_csv(directory / "class_components.csv", CLASS_COMPONENT_FIELDS,
               build_class_components_rows(rows, training))
 
@@ -140,7 +142,8 @@ def evaluate_frequency_documents(
         },
         "documents": {},
     }
-    _write_class_reports(output_dir / "seen", seen_rows, seen_e2e, seen_predictions, training)
+    _write_class_reports(output_dir / "seen", seen_rows, seen_e2e, seen_predictions, training,
+                         bool(config.get("evaluation", {}).get("seen_include_all_classes", False)))
     known = {record["char"] for record in training}
     for doc in summary["new_split"]["excluded_documents"]:
         records = splits[f"document_{doc}"]

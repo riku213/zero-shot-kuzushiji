@@ -69,8 +69,9 @@ def _stage1_summary(
 def _reports(
     directory: Path, rows: list[dict[str, Any]], e2e: list[dict[str, Any]],
     predictions: dict[str, list[str]], training: list[dict[str, Any]],
+    include_non_kanji: bool = False,
 ) -> None:
-    class_rows = build_per_class_accuracy_rows(rows, e2e, predictions, training)
+    class_rows = build_per_class_accuracy_rows(rows, e2e, predictions, training, include_non_kanji)
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     e2e_by_path = {row["image_path"]: row for row in e2e}
     for row in rows:
@@ -89,7 +90,8 @@ def _reports(
                           "position_novel_slot_count", "components_detail"):
                 entry[field] = "mixed"
     write_csv(directory / "per_class_accuracy.csv",
-              [*PER_CLASS_ACCURACY_FIELDS, "char.accuracy_oracle_old_only", "char.accuracy_e2e_old_only"],
+              [*PER_CLASS_ACCURACY_FIELDS, *(["train_samples_after_holdout"] if include_non_kanji else []),
+               "char.accuracy_oracle_old_only", "char.accuracy_e2e_old_only"],
               class_rows)
     write_csv(directory / "class_components.csv", [*CLASS_COMPONENT_FIELDS, "teacher_variant"],
               build_class_components_rows(rows, training))
@@ -183,7 +185,8 @@ def main() -> None:
             prediction = predictions[record["image_path"]]
             row["stage1_correct"] = prediction in (record["old_form"]["skeleton"], record["new_form"]["skeleton"])
         directory = output if split_name == "test" else output / ("seen" if split_name == "test_seen" else split_name)
-        _reports(directory, rows, e2e, predictions, training)
+        _reports(directory, rows, e2e, predictions, training,
+                 split_name == "test_seen" and bool(config.get("evaluation", {}).get("seen_include_all_classes", False)))
         write_csv(directory / "slot_confidence.csv", CONFIDENCE_FIELDS, confidence)
         groups = _summarize(rows, e2e, predictions, training)
         groups["all"]["by_root_operator"] = _root_metrics(rows, e2e)

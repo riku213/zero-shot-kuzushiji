@@ -29,6 +29,7 @@ from src.two_stage.split_redesign_survey import (
     held_out_count,
     is_kanji,
     load_variants,
+    partition_metrics,
     validate_variant_inputs,
     variant_reports,
 )
@@ -118,9 +119,30 @@ def prepare_new_split(
         by_document[doc].append(record)
         representatives.setdefault(character, record)
     counts = aggregate_excluding(dict(documents), excluded)
-    known, validation, unseen = verify_assignments(
-        counts, int(options["target_unseen_samples"]), resolve_path(options["reference_assignments"])
-    )
+    by_character: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for doc, doc_records in by_document.items():
+        if doc not in excluded:
+            for record in doc_records:
+                by_character[record["char"]].append(record)
+    mod3 = options.get("mod3_snapshot")
+    if mod3:
+        from src.two_stage.mod3_split import load_snapshot, mod3_assignments, save_snapshot
+
+        snapshot = resolve_path(mod3)
+        ratio, seed, target = (float(experiment["seen_test_ratio"]), int(experiment["seed"]),
+                               int(options["target_unseen_samples"]))
+        if snapshot.exists():
+            known, validation, unseen, splits = load_snapshot(snapshot, dict(by_character), root, seed, ratio, target)
+        else:
+            if options.get("mod3_reuse_only", False):
+                raise FileNotFoundError(f"G1 split snapshot is required for reuse: {snapshot}")
+            known, validation, unseen = mod3_assignments(counts, target)
+            splits = split_frequency_records(dict(by_character), known, validation, unseen, ratio, seed)
+            save_snapshot(snapshot, dict(by_character), root, known, validation, unseen, splits, seed, ratio, target)
+    else:
+        known, validation, unseen = verify_assignments(
+            counts, int(options["target_unseen_samples"]), resolve_path(options["reference_assignments"])
+        )
     all_counts = sum(documents.values(), Counter())
     ids_by_character = merge_ids_entries(read_ids_entries([resolve_path(path) for path in data["ids_files"]]))
     parsed_ids: dict[str, IDSNode] = {}
@@ -207,15 +229,11 @@ def prepare_new_split(
             record["old_form"] = patches[record["char"]]
             record["new_form"] = new_patches.get(record["char"], patches[record["char"]])
             record["is_old_form_target"] = record["char"] in adaptive_targets
-    by_character: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for doc, doc_records in by_document.items():
-        if doc not in excluded:
-            for record in doc_records:
-                by_character[record["char"]].append(record)
-    splits = split_frequency_records(
-        dict(by_character), known, validation, unseen,
-        float(experiment["seen_test_ratio"]), int(experiment["seed"]),
-    )
+    if not mod3:
+        splits = split_frequency_records(
+            dict(by_character), known, validation, unseen,
+            float(experiment["seen_test_ratio"]), int(experiment["seed"]),
+        )
     unique_by_document: dict[str, list[str]] = {}
     for doc in excluded:
         splits[f"document_{doc}"] = by_document[doc]
@@ -233,11 +251,17 @@ def prepare_new_split(
         "source", "source_split", "source_samples", "target", "target_split", "target_samples", "ids", "sample_share_all",
     ], collision_rows)
     summary["new_split"] = {
-        "excluded_documents": excluded, "reference_assignments": str(resolve_path(options["reference_assignments"])),
+        "excluded_documents": excluded, "reference_assignments": str(
+            resolve_path(mod3 if mod3 else options["reference_assignments"])
+        ),
         "assignments_match": True, "old_form_classes": len(mapping),
         "overlay_classes": len(overlay_rows), "overlay_samples_all_documents": sum(r["samples_all_documents"] for r in overlay_rows),
         "cross_split_old_form_collisions": len(collision_rows), "document_unique_characters": unique_by_document,
     }
+    if experiment.get("split_statistics", False):
+        summary["new_split"]["partition_metrics_old_ids"] = partition_metrics(
+            counts, patches, float(experiment["seen_test_ratio"]), known, validation, unseen
+        )
     if adaptive:
         candidates: dict[str, list[str]] = defaultdict(list)
         for character, patch in patches.items():

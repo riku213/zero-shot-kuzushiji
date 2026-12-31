@@ -4,8 +4,6 @@
 
 F1・F2の `stage1/best.pt` と `stage2/best.pt`、`summary.json`、`split_manifest.json` を参照する。F1/F2のImageNet事前学習、旧字体IDS、depth1 ⿻の単一部品化、2文書除外、seed 42、既知10%保留、中央値glyph codebookは変更しない。分割ファイルには画像単位の割当が保存されていないため、既存の並べ替えとseedで決定的に再構成し、既存のクラス一覧・各分割件数・参照割当CSVと照合する。画像単位の元の割当との完全一致は証明できない。再構成後の画像パスのSHA-256を記録し、同一コマンド内の各工程で一致を確認する。
 
-データ準備のみの確認では、F1/F2とも保存済みクラス一覧・件数と一致し、再構成した画像パスのSHA-256も両者で一致した。train 920,676、validation 4,993、test 5,000、test_seen 101,415画像。元の画像単位割当との照合ではない。
-
 ### コマンド1：既知クラス別評価
 
 F1・F2の両Stageの既存checkpointを使い、test_seenのみを推論する。出力先は `outputs/261228_01_known_class_eval_f1/`、`outputs/261228_02_known_class_eval_f2/`。学習サンプル数はtest_seen保留後の件数。CSVは漢字・かな・記号を含み、既知漢字の各精度を既存結果と照合して `summary.json` に記録する。不一致なら警告する。

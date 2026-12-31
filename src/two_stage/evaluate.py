@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+from collections import Counter
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -639,7 +640,9 @@ def build_per_class_accuracy_rows(
     e2e_rows: list[dict[str, Any]],
     stage1_predictions: dict[str, list[str]],
     training_records: list[dict[str, Any]],
+    include_non_kanji: bool = False,
 ) -> list[dict[str, Any]]:
+    train_counts = Counter(record["char"] for record in training_records)
     training_components = {part for record in training_records for part in record["components"]}
     train_frequency = _training_component_frequencies(training_records)
     training_positions = {
@@ -652,7 +655,7 @@ def build_per_class_accuracy_rows(
     e2e_by_path = {row["image_path"]: row for row in e2e_rows}
     by_character: dict[str, list[dict[str, Any]]] = {}
     for row in oracle_rows:
-        if row.get("has_ids", False):
+        if include_non_kanji or row.get("has_ids", False):
             by_character.setdefault(row["char"], []).append(row)
 
     class_rows = []
@@ -679,8 +682,13 @@ def build_per_class_accuracy_rows(
                 "character": character,
                 "codepoint": first.get("codepoint", f"U+{ord(character):04X}"),
                 "samples": len(rows),
+                **({"train_samples_after_holdout": train_counts[character]} if include_non_kanji else {}),
                 "depth": first["depth"],
-                "component_novelty": _component_novelty_category(first, training_components),
+                "component_novelty": (
+                    _component_novelty_category(first, training_components) if first.get("has_ids", False)
+                    else ("all_known" if all(part in training_components for part in first["components"])
+                          else "all_unseen")
+                ),
                 "position_novelty": "pos_known" if position_labels and all(
                     label == "position_known" for label in position_labels
                 ) else "pos_novel",
