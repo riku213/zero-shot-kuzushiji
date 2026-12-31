@@ -42,8 +42,8 @@ def load_config(path: Path) -> dict[str, Any]:
     input_bias = config.get("stage2", {}).get("input_bias", "none")
     if input_bias not in {"none", "region"}:
         raise ValueError("stage2.input_bias must be 'none' or 'region'.")
-    if input_bias == "region" and config.get("stage2", {}).get("encoder") != "resnet18":
-        raise ValueError("stage2.input_bias='region' currently requires stage2.encoder=resnet18.")
+    if config.get("stage2", {}).get("input_bias_resize", "stretch") not in {"stretch", "pad"}:
+        raise ValueError("stage2.input_bias_resize must be 'stretch' or 'pad'.")
     return config
 
 
@@ -74,16 +74,28 @@ def prepare_data(config: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]
         max_samples_per_class=experiment_config.get("max_samples_per_class"),
         seed=int(experiment_config["seed"]),
     )
-    splits = split_records(
-        records,
-        float(experiment_config["train_ratio"]),
-        float(experiment_config["validation_ratio"]),
-        int(experiment_config["seed"]),
-        str(experiment_config.get("split", "random")),
-        float(experiment_config.get("seen_test_ratio", 0.1)),
-    )
+    if "frequency_document_split" in experiment_config:
+        from src.two_stage.new_split import prepare_new_split
+
+        splits, reverse_index, summary = prepare_new_split(config, records, summary)
+    else:
+        splits = split_records(
+            records,
+            float(experiment_config["train_ratio"]),
+            float(experiment_config["validation_ratio"]),
+            int(experiment_config["seed"]),
+            str(experiment_config.get("split", "random")),
+            float(experiment_config.get("seen_test_ratio", 0.1)),
+        )
     summary["split_samples"] = {key: len(value) for key, value in splits.items()}
     summary["split_classes"] = {key: len({record["char"] for record in value}) for key, value in splits.items()}
+    if "reference_split_dir" in experiment_config:
+        from src.two_stage.reference_split import verify_reference_split
+
+        summary["reference_split_verification"] = verify_reference_split(
+            splits, summary, config, resolve_path(experiment_config["reference_split_dir"]),
+            resolve_path(experiment_config["split_fingerprint_file"]),
+        )
     return splits, reverse_index, summary
 
 
@@ -156,6 +168,7 @@ def stage1_collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "image": torch.stack([item["image"] for item in batch]),
         "skeleton": [item["skeleton"] for item in batch],
         "char": [item["char"] for item in batch],
+        "image_path": [item["image_path"] for item in batch],
         "has_ids": [item.get("has_ids", True) for item in batch],
         "depth": [int(item.get("depth", 0)) for item in batch],
     }
