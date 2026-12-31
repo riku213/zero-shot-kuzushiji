@@ -61,6 +61,22 @@ The exact run arguments and metrics are recorded in `command.md` and the respect
 | 2026-12-19 Stage 1 ViT分類 (m4a) | [two_stage_m4a_vit_classifier.yaml](../configs/two_stage_m4a_vit_classifier.yaml)、`outputs/261219_two_stage_m4a_vit_cls/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 2は `outputs/261206_two_stage_m36_gzsl/unseen_character/stage2/best.pt` を再利用。 |
 | 2026-12-20 Stage 2 ResNet分類 (m4b) | [two_stage_m4b_resnet_stage2.yaml](../configs/two_stage_m4b_resnet_stage2.yaml)、`outputs/261220_two_stage_m4b_resnet_s2/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 1は `outputs/261206_two_stage_m36_gzsl/unseen_character/stage1/best.pt` を再利用し、Stage 2をResNet-18 layer3で再学習。 |
 | 2026-12-21 Stage 2 region-bias (m4c) | [two_stage_m4c_region_bias.yaml](../configs/two_stage_m4c_region_bias.yaml)、`outputs/261221_two_stage_m4c_region_bias/unseen_character/command.md` | 未実行。GZSL split、2026-10-18 median codebook、Stage 1はm3.6 ResNet checkpointを再利用し、Stage 2をResNet-18 layer3・スロット領域cropで再学習。 |
+| 2026-12-21 Stage 2 region-bias 余白方式 (m4c ablation) | [two_stage_m4c_pad_ablation.yaml](../configs/two_stage_m4c_pad_ablation.yaml)、`outputs/261221_two_stage_m4c_pad_ablation/unseen_character/command.md` | 準備済み・未実行。入力は2026-10-18 median codebook、Stage 1はm3.6 ResNet checkpoint、Stage 2はResNet-18 layer3をアスペクト比保持・余白埋めで再学習。 |
+| 2026-12-22 Stage 1 ViT生成 (m5) | [two_stage_m5_vit_generator.yaml](../configs/two_stage_m5_vit_generator.yaml)、`outputs/261222_two_stage_m5_vit_generator/unseen_character/command.md` | 準備済み・未実行。2026-10-18 median codebook、ImageNet ViT-B/16からStage 1を学習し、Stage 2にはm4c余白方式のepoch 22 `best.pt`を再利用。 |
+| 2026-12-25 頻度順・文書除外 2条件 | [コマンドと設定](new-split-training/command.md) | 準備済み・未実行。2文書除外、未知目標5,000、旧字体IDS、2026-10-18 median codebook。全画像ViTと余白方式を順次実行。 |
+| 2026-12-27 旧字体適応学習 2条件 | [コマンドと設定](kyujitai-adaptive/command.md) | 準備のみ。F1/F2と同じ分割・入力・median codebook、ImageNet事前学習重みから両Stageを独立に学習。既存F1/F2 checkpointは使用しない。結果は未取得。 |
+| 2026-12-29 既知評価・ViT化条件 | [コマンドと設定](known-vit-conditions/command.md) | 準備のみ。F1/F2の両Stage checkpointを既知評価に使用。ViT化A/BはF2の片Stageを再利用し、CはA/Bを組み合わせる。結果は未取得。 |
+| F2f・G1・G1a | [コマンドと設定](f2f-g1-g1a/command.md) | 準備のみ。F2の設定と分割検証用checkpoint、2026-10-18 median codebookを使用。F2fは現行分割、G1/G1aは共通のmod 3分割。結果は未取得。 |
+
+### 2026-12-25 頻度順分割3案の調査
+
+[実行手順・日本語結果](split-redesign-survey-command.md)に設定・コマンド・分布を記録。文書除外なし、M3.6 GZSL設定と2026-10-18 median glyph codebookを使用し、未知3,000／4,999／10,002サンプルの3案を集計した。モデルの学習・評価・重みは使用していない。詳細生成物は `outputs/261225_split_scenarios_3/`。
+
+### M4c入力画像の可視化（2026-12-22）
+
+`conda activate kuzushiji` 後、リポジトリrootで `python -m src.two_stage.visualize_input_samples` を実行。上記M4c設定の入力データ・median codebookから分割を再構成し、両実験の分割マニフェストと照合した。未知テストのIDSあり・深さ1以上からseed 42で100レコードを選び、全218スロットを引き延ばし・余白方式の両方で保存した。checkpointの読み込み、学習、評価は行っていない。
+
+各出力先は `outputs/261221_two_stage_m4c_region_bias/unseen_character/input_image_samples/` と `outputs/261221_two_stage_m4c_pad_ablation/unseen_character/input_image_samples/`。各 `index.csv` の座標はマージン適用前の正規化座標であり、実際のcropには両方式とも0.1のマージンを適用する。画像は既存処理でImageNet正規化後にcropし、保存時に `画像 × std + mean` で逆正規化する。余白色は正規化後のcrop矩形四隅をチャネルごとに平均する。既存の同名画像やindexは上書きしないため、再実行時は別途保存先を確保する必要がある。
 
 ## Proposed Fixed 592-Bit Tree Format
 

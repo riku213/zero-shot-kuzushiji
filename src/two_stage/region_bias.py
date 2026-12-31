@@ -81,6 +81,7 @@ def crop_resize_regions(
     regions: Tensor,
     output_size: int,
     margin: float = 0.1,
+    resize: str = "stretch",
 ) -> Tensor:
     if images.ndim != 4:
         raise ValueError("images must have shape (batch, channels, height, width).")
@@ -90,6 +91,8 @@ def crop_resize_regions(
         raise ValueError("output_size must be positive.")
     if not math.isfinite(margin) or margin < 0:
         raise ValueError("margin must be a finite non-negative value.")
+    if resize not in {"stretch", "pad"}:
+        raise ValueError("resize must be 'stretch' or 'pad'.")
 
     boxes = regions.to(device=images.device, dtype=images.dtype)
     x0, y0, x1, y1 = boxes.unbind(dim=1)
@@ -100,17 +103,55 @@ def crop_resize_regions(
     x1 = (x1 + margin * width).clamp(0.0, 1.0)
     y1 = (y1 + margin * height).clamp(0.0, 1.0)
 
-    centers = (torch.arange(output_size, device=images.device, dtype=images.dtype) + 0.5)
-    centers = centers / output_size
-    x_positions = x0[:, None] + (x1 - x0)[:, None] * centers[None, :]
-    y_positions = y0[:, None] + (y1 - y0)[:, None] * centers[None, :]
+    centers = torch.arange(output_size, device=images.device, dtype=images.dtype) + 0.5
+    if resize == "pad":
+        image_height, image_width = images.shape[-2:]
+        crop_width = (x1 - x0) * image_width
+        crop_height = (y1 - y0) * image_height
+        long_side = torch.maximum(crop_width, crop_height)
+        scaled_width = (output_size * crop_width / long_side).round().clamp(1, output_size)
+        scaled_height = (output_size * crop_height / long_side).round().clamp(1, output_size)
+        left = torch.floor((output_size - scaled_width) / 2)
+        top = torch.floor((output_size - scaled_height) / 2)
+        x_fraction = (centers[None, :] - left[:, None]) / scaled_width[:, None]
+        y_fraction = (centers[None, :] - top[:, None]) / scaled_height[:, None]
+    else:
+        x_fraction = centers[None, :] / output_size
+        y_fraction = centers[None, :] / output_size
+    x_positions = x0[:, None] + (x1 - x0)[:, None] * x_fraction
+    y_positions = y0[:, None] + (y1 - y0)[:, None] * y_fraction
     grid_x = (2 * x_positions - 1)[:, None, :].expand(-1, output_size, -1)
     grid_y = (2 * y_positions - 1)[:, :, None].expand(-1, -1, output_size)
     grid = torch.stack((grid_x, grid_y), dim=-1)
-    return F.grid_sample(
+    resized = F.grid_sample(
         images,
         grid,
         mode="bilinear",
         padding_mode="border",
         align_corners=False,
     )
+    if resize == "stretch":
+        return resized
+
+    x_offset = torch.minimum((x1 - x0) / 2, torch.full_like(x0, 0.5 / image_width))
+    y_offset = torch.minimum((y1 - y0) / 2, torch.full_like(y0, 0.5 / image_height))
+    corner_x = torch.stack((x0 + x_offset, x1 - x_offset), dim=1)
+    corner_y = torch.stack((y0 + y_offset, y1 - y_offset), dim=1)
+    corner_grid = torch.stack(
+        (
+            (2 * corner_x - 1)[:, None, :].expand(-1, 2, -1),
+            (2 * corner_y - 1)[:, :, None].expand(-1, -1, 2),
+        ),
+        dim=-1,
+    )
+    corners = F.grid_sample(
+        images, corner_grid, mode="bilinear", padding_mode="border", align_corners=False
+    )
+    background = corners.mean(dim=(2, 3), keepdim=True)
+    inside_x = (centers[None, :] >= left[:, None]) & (
+        centers[None, :] < (left + scaled_width)[:, None]
+    )
+    inside_y = (centers[None, :] >= top[:, None]) & (
+        centers[None, :] < (top + scaled_height)[:, None]
+    )
+    return torch.where(inside_y[:, None, :, None] & inside_x[:, None, None, :], resized, background)
