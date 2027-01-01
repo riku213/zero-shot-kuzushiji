@@ -642,7 +642,7 @@ def build_per_class_accuracy_rows(
     training_records: list[dict[str, Any]],
     include_non_kanji: bool = False,
 ) -> list[dict[str, Any]]:
-    train_counts = Counter(record["char"] for record in training_records)
+    train_counts = Counter(record["char"] for record in training_records) if include_non_kanji else Counter()
     training_components = {part for record in training_records for part in record["components"]}
     train_frequency = _training_component_frequencies(training_records)
     training_positions = {

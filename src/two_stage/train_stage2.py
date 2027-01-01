@@ -188,11 +188,13 @@ def main() -> None:
         splits["train"], input_vocab, component_vocab, int(data_config["image_size"]),
         int(stage_config["batch_size"]), int(data_config["num_workers"]), True, max_skeleton_length,
         str(stage_config.get("input_bias", "none")),
+        lazy=bool(data_config.get("lazy_slot_instances", False)),
     )
     validation_loader = slot_loader(
         splits["validation"], input_vocab, component_vocab, int(data_config["image_size"]),
         int(stage_config["batch_size"]), int(data_config["num_workers"]), False, max_skeleton_length,
         str(stage_config.get("input_bias", "none")),
+        lazy=bool(data_config.get("lazy_slot_instances", False)),
     )
     output_dir = resolve_path(config["experiment"]["output_dir"]) / "stage2"
     output_dir.mkdir(parents=True, exist_ok=True)

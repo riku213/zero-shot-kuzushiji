@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import copy
 import json
 import os
@@ -9,7 +10,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import torch
 import yaml
@@ -33,7 +34,7 @@ def validate_f2(config_path: Path, output: Path, device: str) -> None:
 
 
 def make_config(base: dict[str, Any], name: str, output: Path, g1_snapshot: Path,
-                reference: Path) -> dict[str, Any]:
+                reference: Path, low_memory: bool = False) -> dict[str, Any]:
     config = copy.deepcopy(base)
     experiment = config["experiment"]
     experiment.update({
@@ -50,10 +51,40 @@ def make_config(base: dict[str, Any], name: str, output: Path, g1_snapshot: Path
         options["mod3_snapshot"] = str(g1_snapshot)
         options["mod3_reuse_only"] = name == "G1a"
     config["evaluation"]["seen_include_all_classes"] = True
+    if low_memory:
+        config["data"].update({"num_workers": 0, "lazy_slot_instances": True})
     config["tracking"].update({
         "wandb_dir": str(output), "result_id": name, "result_yaml": str(output / f"{name}_result.yaml"),
     })
     return config
+
+
+def run_logged(command: list[str], log: TextIO, environment: dict[str, str]) -> None:
+    description = subprocess.list2cmdline(command)
+    log.write(description + "\n")
+    log.flush()
+    print(f"Running {description}", flush=True)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment) as process:
+        if process.stdout is None:
+            raise RuntimeError("Subprocess output pipe was not created.")
+        while chunk := process.stdout.read1(4096):
+            text = decoder.decode(chunk)
+            log.write(text)
+            log.flush()
+            encoding = sys.stdout.encoding or "utf-8"
+            sys.stdout.write(text.encode(encoding, errors="backslashreplace").decode(encoding))
+            sys.stdout.flush()
+        remaining = decoder.decode(b"", final=True)
+        if remaining:
+            log.write(remaining)
+            log.flush()
+            encoding = sys.stdout.encoding or "utf-8"
+            sys.stdout.write(remaining.encode(encoding, errors="backslashreplace").decode(encoding))
+            sys.stdout.flush()
+        returncode = process.wait()
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, command)
 
 
 def prefix_reports(output: Path, name: str) -> None:
@@ -71,7 +102,7 @@ def prefix_reports(output: Path, name: str) -> None:
                 shutil.copyfileobj(source, target)
 
 
-def run(base_path: Path, outputs_root: Path, device: str) -> None:
+def run(base_path: Path, outputs_root: Path, device: str, low_memory: bool = False) -> None:
     base = load_config(base_path)
     reference = resolve_path(base["experiment"]["output_dir"])
     if outputs_root == reference or reference in outputs_root.parents:
@@ -104,7 +135,7 @@ def run(base_path: Path, outputs_root: Path, device: str) -> None:
             output.mkdir(parents=True, exist_ok=False)
             if name == "G1":
                 snapshot = output / "G1_split_snapshot.json"
-            config = make_config(base, name, output, snapshot or output / "unused.json", reference)
+            config = make_config(base, name, output, snapshot or output / "unused.json", reference, low_memory)
             config_path = output / f"{name}_config.yaml"
             config_path.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8")
             (output / f"{name}_config_diff_from_f2.json").write_text(
@@ -114,20 +145,17 @@ def run(base_path: Path, outputs_root: Path, device: str) -> None:
                        "evaluate" if name == "G1" else "evaluate_kyujitai_adaptive"]
             environment = dict(os.environ)
             environment["PYTHONIOENCODING"] = "utf-8"
+            environment.setdefault("TQDM_ASCII", " .:-=+*#%@")
             with (output / f"{name}_run.log").open("x", encoding="utf-8") as log:
                 if name == "F2f":
                     command = [sys.executable, "-m", "src.two_stage.run_f2f_g1_g1a", "--validate-f2",
                                "--base-config", str(base_path), "--validation-output",
                                str(output / "f2_reference_validation"), "--device", device]
-                    log.write(subprocess.list2cmdline(command) + "\n")
-                    log.flush()
-                    subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT, env=environment)
+                    run_logged(command, log, environment)
                 for module in modules:
                     command = [sys.executable, "-m", f"src.two_stage.{module}",
                                "--config", str(config_path), "--device", device]
-                    log.write(subprocess.list2cmdline(command) + "\n")
-                    log.flush()
-                    subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT, env=environment)
+                    run_logged(command, log, environment)
             prefix_reports(output, name)
             statuses[name] = True
             event(name, "succeeded")
@@ -143,6 +171,8 @@ def main() -> None:
     parser.add_argument("--base-config", type=Path, required=True)
     parser.add_argument("--outputs-root", type=Path, default=Path("outputs"))
     parser.add_argument("--device", required=True)
+    parser.add_argument("--low-memory", action="store_true",
+                        help="Use zero data workers and lazily construct Stage 2 slot instances.")
     parser.add_argument("--validate-f2", action="store_true")
     parser.add_argument("--validation-output", type=Path)
     args = parser.parse_args()
@@ -152,7 +182,7 @@ def main() -> None:
             parser.error("--validation-output is required with --validate-f2")
         validate_f2(base, args.validation_output.resolve(), args.device)
     else:
-        run(base, args.outputs_root.resolve(), args.device)
+        run(base, args.outputs_root.resolve(), args.device, args.low_memory)
 
 
 if __name__ == "__main__":

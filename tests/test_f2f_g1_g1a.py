@@ -2,8 +2,15 @@ from __future__ import annotations
 
 import copy
 import csv
+import contextlib
+import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -14,7 +21,7 @@ from src.two_stage.evaluate_kyujitai_adaptive import _reports
 from src.two_stage.mod3_split import load_snapshot, mod3_assignments, save_snapshot
 from src.two_stage.new_split import split_frequency_records
 from src.two_stage.new_split_evaluation import _write_class_reports
-from src.two_stage.run_f2f_g1_g1a import make_config, run
+from src.two_stage.run_f2f_g1_g1a import make_config, run, run_logged
 
 
 class F2fG1Tests(unittest.TestCase):
@@ -93,6 +100,42 @@ class F2fG1Tests(unittest.TestCase):
                 options = config["experiment"]["frequency_document_split"]
                 self.assertEqual(options["mod3_snapshot"], str(root / "snapshot.json"))
                 self.assertEqual(options["mod3_reuse_only"], name == "G1a")
+        low_memory = make_config(base, "G1", root / "G1", root / "snapshot.json", root / "f2", True)
+        self.assertEqual(low_memory["data"], {"num_workers": 0, "lazy_slot_instances": True})
+        self.assertEqual(base["data"], {})
+
+    def test_subprocess_progress_is_streamed_before_exit_and_logged(self) -> None:
+        captured = io.StringIO()
+        log = io.StringIO()
+        errors: list[BaseException] = []
+
+        def execute() -> None:
+            try:
+                environment = dict(os.environ)
+                environment["TQDM_ASCII"] = " .:-=+*#%@"
+                run_logged([sys.executable, "-u", "-c",
+                            "import time; from tqdm import tqdm; p=tqdm(total=2, mininterval=0); "
+                            "p.update(1); time.sleep(2); p.update(1); p.close()"], log, environment)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with contextlib.redirect_stdout(captured):
+            thread = threading.Thread(target=execute)
+            thread.start()
+            deadline = time.monotonic() + 10
+            while "50%" not in captured.getvalue() and time.monotonic() < deadline and thread.is_alive():
+                time.sleep(0.02)
+            saw_early_progress = "50%" in captured.getvalue() and thread.is_alive()
+            thread.join(timeout=15)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(errors)
+        self.assertTrue(saw_early_progress)
+        self.assertIn("50%", captured.getvalue())
+        self.assertIn("50%", log.getvalue())
+        self.assertIn("100%", log.getvalue())
+        self.assertIn("\r", log.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+            run_logged([sys.executable, "-c", "raise SystemExit(3)"], io.StringIO(), dict(os.environ))
 
     def test_runner_continues_after_failure(self) -> None:
         base = {"experiment": {"output_dir": "f2", "frequency_document_split": {}},
@@ -100,7 +143,7 @@ class F2fG1Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             with patch("src.two_stage.run_f2f_g1_g1a.load_config", return_value=base), \
-                 patch("src.two_stage.run_f2f_g1_g1a.subprocess.run",
+                 patch("src.two_stage.run_f2f_g1_g1a.run_logged",
                        side_effect=[OSError("failure"), None, None, None, None, None, None]) as command:
                 with self.assertRaises(SystemExit):
                     run(root / "base.yaml", root, "cpu")

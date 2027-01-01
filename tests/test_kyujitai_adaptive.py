@@ -191,7 +191,7 @@ class AdaptiveTests(unittest.TestCase):
             splits = {"train": [items[0]], "validation": [items[1]], "test": [items[2], unseen]}
             config = load_config(Path("configs") / "two_stage_kyujitai_adaptive_vit.yaml")
             config["experiment"]["output_dir"] = str(output)
-            config["data"].update({"image_size": 4, "num_workers": 0})
+            config["data"].update({"image_size": 4, "num_workers": 0, "lazy_slot_instances": True})
             config["stage2"]["epochs"] = 2
             vocab = {"id_to_skeleton": {0: items[0]["old_form"]["skeleton"],
                                         1: items[0]["new_form"]["skeleton"]}}
@@ -205,10 +205,12 @@ class AdaptiveTests(unittest.TestCase):
                  patch("src.two_stage.evaluate.load_stage1_checkpoint", return_value=(FixedClassifier(), vocab)), \
                  patch("src.two_stage.train_stage2.load_eligible_leaves", return_value={"木", "火"}), \
                  patch("src.two_stage.train_stage2.Stage2SlotFiller", FakeFiller), \
-                 patch("src.two_stage.train_stage2.slot_loader", return_value=[]), \
+                 patch("src.two_stage.train_stage2.slot_loader", return_value=[]) as make_loader, \
                  patch("src.two_stage.train_stage2.start_wandb", return_value=MagicMock()), \
                  patch("src.two_stage.train_stage2._run_epoch", side_effect=epochs):
                 train_main()
+            self.assertEqual(len(make_loader.call_args_list), 2)
+            self.assertTrue(all(call.kwargs["lazy"] for call in make_loader.call_args_list))
             checkpoint = torch.load(output / "stage2" / "best.pt", map_location="cpu", weights_only=False)
             self.assertEqual(checkpoint["epoch"], 1)
             component_vocab = checkpoint["vocabularies"]["component_vocab"]

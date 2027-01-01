@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import pickle
 import random
+from array import array
+from bisect import bisect_right
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ import numpy as np
 import torch
 from PIL import Image, UnidentifiedImageError
 from torch.utils.data import Dataset
+from tqdm import tqdm
 
 from src.fare_pipeline import merge_ids_entries, read_ids_entries
 from src.structured_codebook import IDSNode, STRUCTURE_SET, canonical_ids, parse_ids_expression
@@ -379,15 +382,52 @@ class SlotInstanceDataset(Dataset[dict[str, Any]]):
         return len(self.instances)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        instance = self.instances[index]
-        item = {
-            **instance,
-            "input_ids": torch.tensor(instance["input_ids"], dtype=torch.long),
-            "image": image_to_tensor(instance["image_path"], self.image_size),
-        }
-        if "slot_region" in instance:
-            item["slot_region"] = torch.tensor(instance["slot_region"], dtype=torch.float32)
-        return item
+        return slot_instance_item(self.instances[index], self.image_size)
+
+
+def slot_instance_item(instance: dict[str, Any], image_size: int) -> dict[str, Any]:
+    item = {
+        **instance,
+        "input_ids": torch.tensor(instance["input_ids"], dtype=torch.long),
+        "image": image_to_tensor(instance["image_path"], image_size),
+    }
+    if "slot_region" in instance:
+        item["slot_region"] = torch.tensor(instance["slot_region"], dtype=torch.float32)
+    return item
+
+
+class LazySlotInstanceDataset(Dataset[dict[str, Any]]):
+    def __init__(
+        self, records: list[dict[str, Any]], image_size: int, input_vocab: dict[str, int],
+        component_vocab: dict[str, int], max_skeleton_length: int, input_bias: str,
+    ) -> None:
+        self.records = records
+        self.image_size = image_size
+        self.input_vocab = input_vocab
+        self.component_vocab = component_vocab
+        self.max_skeleton_length = max_skeleton_length
+        self.input_bias = input_bias
+        self.offsets = array("Q", [0])
+        for record in tqdm(records, desc="Stage 2 slot indexing", leave=False):
+            instances = expand_filled_marker_instances(
+                record, input_vocab, component_vocab, max_skeleton_length, input_bias
+            )
+            self.offsets.append(self.offsets[-1] + len(instances))
+
+    def __len__(self) -> int:
+        return self.offsets[-1]
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
+            raise IndexError(index)
+        record_index = bisect_right(self.offsets, index) - 1
+        instances = expand_filled_marker_instances(
+            self.records[record_index], self.input_vocab, self.component_vocab,
+            self.max_skeleton_length, self.input_bias,
+        )
+        return slot_instance_item(instances[index - self.offsets[record_index]], self.image_size)
 
 
 def _operator_depth(node: IDSNode) -> int:

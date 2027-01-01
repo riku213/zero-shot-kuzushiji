@@ -10,10 +10,11 @@ from typing import Any
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 from src.two_stage.data.pipeline import (
     ImageRecordDataset,
+    LazySlotInstanceDataset,
     SlotInstanceDataset,
     expand_filled_marker_instances,
     prepare_class_records,
@@ -141,25 +142,32 @@ def slot_loader(
     shuffle: bool,
     max_skeleton_length: int | None = None,
     input_bias: str = "none",
+    lazy: bool = False,
 ) -> DataLoader:
     if not records:
         raise ValueError("Cannot construct a Stage 2 loader from an empty split.")
     if max_skeleton_length is None:
         max_skeleton_length = max(len(record["skeleton"]) for record in records)
-    instances = [
-        instance
-        for record in records
-        for instance in expand_filled_marker_instances(
-            record,
-            input_vocab,
-            component_vocab,
-            max_skeleton_length=max_skeleton_length,
-            input_bias=input_bias,
+    dataset: Dataset[dict[str, Any]]
+    if lazy:
+        dataset = LazySlotInstanceDataset(
+            records, image_size, input_vocab, component_vocab, max_skeleton_length, input_bias
         )
-    ]
-    if not instances:
+    else:
+        instances = [
+            instance
+            for record in records
+            for instance in expand_filled_marker_instances(
+                record,
+                input_vocab,
+                component_vocab,
+                max_skeleton_length=max_skeleton_length,
+                input_bias=input_bias,
+            )
+        ]
+        dataset = SlotInstanceDataset(instances, image_size)
+    if not len(dataset):
         raise ValueError("No Stage 2 slot instances were created.")
-    dataset = SlotInstanceDataset(instances, image_size)
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=workers)
 
 

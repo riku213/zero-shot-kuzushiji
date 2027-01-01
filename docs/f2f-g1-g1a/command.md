@@ -26,3 +26,17 @@ python -m src.two_stage.run_f2f_g1_g1a --base-config "configs\two_stage_frequenc
 ```
 
 各条件のフォルダ名の日付はその条件の開始日。出力は `日付_F2f_kyujitai_adaptive`、`日付_G1_mod3_split`、`日付_G1a_mod3_split_kyujitai_adaptive`。評価・集計ファイルには実験番号付きのコピーを作り、既存コードが参照する固定名と `stage1/best.pt`・`stage2/best.pt` も維持する。たとえば `seen/G1a_per_class_accuracy.csv` と `seen/per_class_accuracy.csv` は同じ内容。固定教師は `stage2/teacher_assignments.csv` と番号付きコピーに保存する。
+
+## [27/01/01] メモリを抑えた最初からの再実行
+
+12月31日の実行では、F2fのStage 2で `MemoryError`、G1のStage 1でWindowsエラー1455（ページングファイル不足）が発生した。進行中の旧プロセスを実行元の端末で中断し、終了を確認してから再実行する。既存のcheckpointや出力は削除・上書きしない。今回は完了済みF2f Stage 1も再利用せず、3条件を最初から実行する。
+
+`--low-memory` により学習・事前推論の `num_workers` を4から0にし、Stage 2のスロット事例は全件を辞書として保持せず必要時に生成する。入力画像・教師・学習パラメータは変更しないが、読み込みが遅くなる場合がある。メモリ不足が絶対に起きないことを保証するものではない。使用しないアプリを閉じ、Windowsのページングファイルを確保しておく。F2の検証checkpoint設定自体は変更せず、その後に生成される各条件の設定に低メモリ設定を記録する。
+
+以下は2027年1月1日の出力先がまだ存在しない場合のコマンド。各条件の当日出力先が既に存在する場合は上書きされず失敗するため、別の空の `--outputs-root` を指定する。進捗は `tqdm` で端末に逐次表示し、同じ内容を各条件の実行ログにも保存する。データ読み込み開始直後など、進捗バーが表示されるまで時間がかかる段階もある。
+
+```powershell
+python -m src.two_stage.run_f2f_g1_g1a --base-config "configs\two_stage_frequency_document_region_pad.yaml" --outputs-root "outputs" --device "cuda" --low-memory
+```
+
+途中経過は、実行開始時に端末へ表示される `outputs/日付_F2f_G1_G1a_log_時刻/events.jsonl` と各条件の `実験番号_run.log` でも確認できる。低メモリ設定のスロット索引は、2スロット×2万件の合成データに対するPython割当計測で、一括展開の27.84 MiBに対し0.35 MiBだった。これは索引作成部分の測定であり、実験全体のメモリ使用量ではない。
